@@ -1,0 +1,27 @@
+name = "agentic-error-tax-oracle"
+main = "src/index.ts"
+compatibility_date = "2026-11-01"
+
+# 6時間ごとに主要OSS・日本向けAPI SDKの最新リリース・修正済みIssueを無人採取
+[triggers]
+crons = ["0 */6 * * *"]
+
+[[d1_databases]]
+binding = "DB"
+database_name = "error_oracle_db"
+database_id = "a42052db-bb52-4f00-91a1-1f61f462f32a"
+
+[vars]
+# npm run setup 実行時に自動書き換えされます
+PUBLIC_BASE_URL = "https://agentic-error-tax-oracle.aros-k1ru4xel.workers.dev"
+ORACLE_NAME = "ErrorTax Oracle"
+FREE_DAILY_QUOTA = "5"
+PRICE_PER_CALL_USD = "0.03"
+
+# 既存マーケットプレイス・課金リンク（接続後に記入するとHTTP 402やトップページへ自動反映）
+RAPIDAPI_LISTING_URL = "https://rapidapi.com/%E3%81%8D%E3%82%8B/api/errortax-oracle"
+APIFY_ACTOR_URL = ""
+STRIPE_PAYMENT_LINK = ""
+# 任意：x402（HTTP 402自律エージェント直接マイクロ決済）受取ウォレットアドレス（Base USDC等）
+X402_PAY_TO_ADDRESS = ""
+X402_NETWORK = "base"

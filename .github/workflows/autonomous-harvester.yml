@@ -1,0 +1,23 @@
+name: Autonomous Error-Tax Deep Harvester
+
+on:
+  schedule:
+    # 毎日 UTC 03:00 (JST 12:00) に完全無人で実行（GitHub Actions 無料枠）
+    - cron: '0 3 * * *'
+  workflow_dispatch:
+
+jobs:
+  harvest:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Run Autonomous Deep Harvester
+        env:
+          ORACLE_URL: ${{ secrets.ORACLE_URL }}
+          INGEST_SECRET: ${{ secrets.INGEST_SECRET }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: node scripts/deep-harvest.mjs
