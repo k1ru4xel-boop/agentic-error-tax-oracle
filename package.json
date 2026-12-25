@@ -1,14 +1,23 @@
 {
   "name": "agentic-error-tax-oracle",
-  "version": "1.0.0",
+  "version": "2.0.0",
   "private": true,
-  "description": "Autonomous AI Token Arbitrage & Error-Tax Oracle (REST + MCP + HTTP 402 + RapidAPI + Apify + GitHub Actions Self-Growth)",
+  "description": "Autonomous AI Token Arbitrage, JP M2M Execution Tools & Evolutionary Error Oracle (REST + MCP + FTS5 + pSEO + HTTP 402 + RapidAPI + Apify + Stripe)",
+  "bin": {
+    "error-tax-oracle": "./bin/cli.mjs"
+  },
   "scripts": {
     "setup": "node setup.mjs",
+    "setup:auto": "node setup.mjs --auto",
+    "upgrade": "node scripts/migrate-db.mjs && npm run typecheck && npx wrangler deploy",
+    "verify:prod": "node scripts/verify-prod.mjs",
     "dev": "wrangler dev",
     "deploy": "wrangler deploy",
     "typecheck": "tsc --noEmit",
+    "test": "npx tsc --noEmit false --module commonjs --moduleResolution node --target es2022 --outDir .test-dist && node --no-warnings tests/integration.test.mjs && rm -rf .test-dist",
     "db:init:remote": "wrangler d1 execute error_oracle_db --remote --file=./schema.sql",
+    "db:migrate:remote": "node scripts/migrate-db.mjs",
+    "db:migrate:local": "node scripts/migrate-db.mjs --local",
     "db:seed:remote": "wrangler d1 execute error_oracle_db --remote --file=./seed_patches.sql",
     "harvest:local": "node scripts/deep-harvest.mjs"
   },

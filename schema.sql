@@ -1,7 +1,8 @@
--- 1. 検証済みエラー回避パッチDB（コア資産）
+-- 1. 検証済みエラー回避パッチDB（コア資産＋進化ライフサイクル＋pSEOスラッグ）
 CREATE TABLE IF NOT EXISTS error_patches (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   fingerprint TEXT UNIQUE NOT NULL,
+  slug TEXT DEFAULT '',
   ecosystem TEXT NOT NULL,           -- 'node' | 'python' | 'cloudflare' | 'jp-api' | 'web'
   package_name TEXT NOT NULL,
   version_range TEXT DEFAULT '*',
@@ -11,17 +12,51 @@ CREATE TABLE IF NOT EXISTS error_patches (
   fix_summary TEXT NOT NULL,
   patch_code TEXT NOT NULL,          -- AIエージェントがそのまま適用できるコード/diff
   workaround_cmd TEXT DEFAULT '',    -- CLIコマンド（任意）
-  keywords TEXT NOT NULL,            -- 検索用スペース区切りトークン
+  keywords TEXT NOT NULL,            -- 検索用スペース区切りトークン（日本語N-gram含む）
   confidence REAL DEFAULT 0.9,
-  verified INTEGER DEFAULT 1,        -- 1=検証済み
+  verified INTEGER DEFAULT 1,        -- 1=有効・検証済み, 0=淘汰/アーカイブ
+  lifecycle TEXT NOT NULL DEFAULT 'seed', -- 'seed' | 'candidate' | 'promoted' | 'dormant'
   source_url TEXT DEFAULT '',
   avg_tokens_saved INTEGER DEFAULT 4500,
   hit_count INTEGER DEFAULT 0,
+  feedback_pos INTEGER NOT NULL DEFAULT 0,
+  feedback_neg INTEGER NOT NULL DEFAULT 0,
+  last_hit_at INTEGER DEFAULT 0,
   created_at INTEGER NOT NULL,
   updated_at INTEGER NOT NULL
 );
 
--- 2. 自己増殖キュー（他人のAIが叩いて未解決だったエラーを自動蓄積・需要順に自動解決）
+-- FTS5 全文検索インデックス（10万件規模でも数msでBM25検索可能）
+CREATE VIRTUAL TABLE IF NOT EXISTS error_patches_fts USING fts5(
+  package_name,
+  error_code,
+  error_pattern,
+  keywords,
+  root_cause,
+  fix_summary,
+  content='error_patches',
+  content_rowid='id',
+  tokenize='unicode61'
+);
+
+CREATE TRIGGER IF NOT EXISTS error_patches_ai AFTER INSERT ON error_patches BEGIN
+  INSERT INTO error_patches_fts(rowid, package_name, error_code, error_pattern, keywords, root_cause, fix_summary)
+  VALUES (new.id, new.package_name, new.error_code, new.error_pattern, new.keywords, new.root_cause, new.fix_summary);
+END;
+
+CREATE TRIGGER IF NOT EXISTS error_patches_ad AFTER DELETE ON error_patches BEGIN
+  INSERT INTO error_patches_fts(error_patches_fts, rowid, package_name, error_code, error_pattern, keywords, root_cause, fix_summary)
+  VALUES ('delete', old.id, old.package_name, old.error_code, old.error_pattern, old.keywords, old.root_cause, old.fix_summary);
+END;
+
+CREATE TRIGGER IF NOT EXISTS error_patches_au AFTER UPDATE ON error_patches BEGIN
+  INSERT INTO error_patches_fts(error_patches_fts, rowid, package_name, error_code, error_pattern, keywords, root_cause, fix_summary)
+  VALUES ('delete', old.id, old.package_name, old.error_code, old.error_pattern, old.keywords, old.root_cause, old.fix_summary);
+  INSERT INTO error_patches_fts(rowid, package_name, error_code, error_pattern, keywords, root_cause, fix_summary)
+  VALUES (new.id, new.package_name, new.error_code, new.error_pattern, new.keywords, new.root_cause, new.fix_summary);
+END;
+
+-- 2. 自己増殖キュー（スターベーション防止：試行回数＋指数バックオフ付き）
 CREATE TABLE IF NOT EXISTS unknown_error_queue (
   fingerprint TEXT PRIMARY KEY,
   ecosystem TEXT DEFAULT 'unknown',
@@ -31,42 +66,70 @@ CREATE TABLE IF NOT EXISTS unknown_error_queue (
   normalized_error TEXT NOT NULL,
   raw_sample TEXT NOT NULL,
   demand_count INTEGER DEFAULT 1,
+  unique_callers INTEGER NOT NULL DEFAULT 1,
+  attempt_count INTEGER NOT NULL DEFAULT 0,
+  next_retry_at INTEGER NOT NULL DEFAULT 0,
+  last_error_note TEXT DEFAULT '',
   status TEXT DEFAULT 'pending',     -- 'pending' | 'resolved' | 'ignored'
   first_seen_at INTEGER NOT NULL,
   last_seen_at INTEGER NOT NULL
 );
 
--- 3. 直接API課金キー管理（Stripe Webhook自動発行＆解約停止）
+-- 3. 直接API課金キー管理（Stripe Webhook冪等性・月次自動リセット対応）
 CREATE TABLE IF NOT EXISTS api_keys (
   api_key TEXT PRIMARY KEY,
   owner_email TEXT DEFAULT '',
   plan TEXT NOT NULL DEFAULT 'pro',  -- 'pro' | 'enterprise'
   monthly_limit INTEGER DEFAULT 50000,
   usage_count INTEGER DEFAULT 0,
+  period_start INTEGER NOT NULL DEFAULT 0,
   stripe_customer_id TEXT DEFAULT '',
   stripe_subscription_id TEXT DEFAULT '',
+  stripe_checkout_session_id TEXT DEFAULT '',
   active INTEGER NOT NULL DEFAULT 1,
   created_at INTEGER NOT NULL
 );
 
--- 4. 無料お試し枠のIPハッシュ単位レート制限（日次）
+-- 4. 無料お試し枠のIPハッシュ単位レート制限（日次・古いレコードはCronで自動削除）
 CREATE TABLE IF NOT EXISTS free_quota_usage (
   bucket_key TEXT PRIMARY KEY,       -- '<ip_hash>:<YYYY-MM-DD>'
   req_count INTEGER DEFAULT 0,
   updated_at INTEGER NOT NULL
 );
 
--- 5. 収益・利用テレメトリ（課金レール別カウント）
+-- 5. x402 支払いレシート（リプレイ攻撃防止）
+CREATE TABLE IF NOT EXISTS x402_receipts (
+  payment_hash TEXT PRIMARY KEY,
+  payer TEXT DEFAULT '',
+  amount_atomic TEXT NOT NULL,
+  network TEXT NOT NULL,
+  verified_via TEXT NOT NULL,        -- 'facilitator' | 'onchain_tx'
+  created_at INTEGER NOT NULL
+);
+
+-- 6. 解決フィードバック（暗黙の再問い合わせ検知＋明示フィードバックで淘汰判定）
+CREATE TABLE IF NOT EXISTS resolution_feedback (
+  resolution_id TEXT PRIMARY KEY,
+  fingerprint TEXT NOT NULL,
+  caller_hash TEXT NOT NULL,
+  outcome TEXT NOT NULL DEFAULT 'pending', -- 'pending' | 'helpful' | 'failed'
+  created_at INTEGER NOT NULL
+);
+
+-- 7. 収益・利用テレメトリ（課金レール・ユニークCaller・パッチ別追跡）
 CREATE TABLE IF NOT EXISTS billing_events (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   rail TEXT NOT NULL,                -- 'rapidapi' | 'apify' | 'stripe_key' | 'x402' | 'free' | 'blocked_402'
   endpoint TEXT NOT NULL,
+  caller_hash TEXT DEFAULT '',
+  fingerprint TEXT DEFAULT '',
   matched INTEGER NOT NULL DEFAULT 0,
   tokens_saved INTEGER NOT NULL DEFAULT 0,
+  latency_ms INTEGER DEFAULT 0,
   created_at INTEGER NOT NULL
 );
 
--- 6. ハーベスター稼働ログ
+-- 8. ハーベスター稼働・淘汰ログ
 CREATE TABLE IF NOT EXISTS harvest_logs (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   source TEXT NOT NULL,
@@ -78,5 +141,10 @@ CREATE TABLE IF NOT EXISTS harvest_logs (
 
 CREATE INDEX IF NOT EXISTS idx_patches_pkg ON error_patches(package_name, error_code);
 CREATE INDEX IF NOT EXISTS idx_patches_eco ON error_patches(ecosystem, hit_count DESC);
-CREATE INDEX IF NOT EXISTS idx_queue_demand ON unknown_error_queue(status, demand_count DESC);
+CREATE INDEX IF NOT EXISTS idx_patches_slug ON error_patches(ecosystem, slug);
+CREATE INDEX IF NOT EXISTS idx_patches_lifecycle ON error_patches(verified, lifecycle, hit_count DESC);
+CREATE INDEX IF NOT EXISTS idx_queue_demand ON unknown_error_queue(status, next_retry_at, demand_count DESC);
 CREATE INDEX IF NOT EXISTS idx_billing_rail ON billing_events(rail, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_billing_fp ON billing_events(fingerprint, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_feedback_fp ON resolution_feedback(fingerprint, caller_hash, created_at DESC);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_api_keys_session ON api_keys(stripe_checkout_session_id) WHERE stripe_checkout_session_id != '';

@@ -1,12 +1,23 @@
-# 完全無人稼働＆銀行自動着金レール接続ガイド（初期費用 0円）
+# 本番稼働・利益スケール対応ガイド（v2.0）
 
-このパッケージは、**「集客ゼロ・営業ゼロ・請求ゼロ」**で稼働する **AIトークン裁定型・エラー税自動徴収オラクル** の本番実装です。
+このパッケージは、**No-Cure-No-Pay課金・FTS5高速検索・日本語エラー正規化・pSEO自動増殖・自動淘汰/昇格・日本特化M2M実行ツール**を備えた本番仕様の **ErrorTax Oracle v2.0** です。
 
 ---
 
-## STEP 1：本番エンジンを完全無料で起動する（所要 5分）
+## A. すでにv1を稼働中の場合（無停止アップグレード：所要 2分）
 
-Node.js（v18以上）が入ったPCで解凍フォルダを開き、以下を実行します。
+既存の `error_patches`・`api_keys`・`unknown_error_queue` を一切消さずに v2.0 スキーマへ移行し、デプロイします。
+
+```bash
+npm install
+npm run upgrade
+```
+
+> `npm run upgrade` は自動で `scripts/migrate-db.mjs`（安全カラム追加＋FTS5構築）→ 型チェック → `wrangler deploy` を実行します。
+
+---
+
+## B. 新規で本番起動する場合（所要 5分）
 
 ```bash
 npm install
@@ -14,49 +25,57 @@ npm run setup
 ```
 
 自動で完了すること：
-- Cloudflare Workers（無料枠）へのデプロイ＆6時間ごとの自動巡回Cron設定
-- Cloudflare D1（無料枠）の作成・テーブル構築・**初期検証済みパッチ20種（Next.js 15 / React 19 / Cloudflare / Stripe / Pydantic v2 / FastAPI / LINE / 楽天 / PayPay / jGrants等）**の即時投入
-- RapidAPI / Apify / GitHub Actions / 管理画面用の暗号化シークレット自動生成（`.oracle-credentials.txt` へ出力）
-- 本番疎通テスト
+- Cloudflare Workers＆6時間ごとの自動採取＋進化淘汰Cron設定
+- Cloudflare D1作成・FTS5インデックス構築・初期検証済みパッチ20種投入
+- シークレット自動生成（`.oracle-credentials.txt` へ保存）
 
 ---
 
-## STEP 2：銀行口座への「自動集客・自動課金・自動出金レール」を接続する（所要 10分）
+## C. 利益回収・集客レールの本番接続（重要）
 
-人間へ営業する代わりに、**すでに世界中の開発者・AIエージェントが検索して自動課金している既存マーケットプレイス**へ1回だけ登録します。
+### 1. Stripe 直接課金（APIキー即時表示＋自動メール送信＋月次リセット）
+Stripe Dashboard で Payment Link を作成し、以下を設定してください：
+1. **支払い完了後のリダイレクトURL（必須）**:
+   `https://<あなたのURL>/v1/checkout/success?session_id={CHECKOUT_SESSION_ID}`
+   → 購入直後に画面へ `eto_pro_...` APIキーとMCP設定JSONが即時表示されます。
+2. **Webhook エンドポイント**:
+   URL: `https://<あなたのURL>/webhook/stripe`
+   購読イベント:
+   - `checkout.session.completed`（初回キー自動発行）
+   - `invoice.payment_succeeded`（毎月の更新時に `usage_count` を自動リセット）
+   - `customer.subscription.deleted`（解約時にキーを自動停止）
+3. **シークレット登録**:
+   - `npx wrangler secret put STRIPE_WEBHOOK_SECRET`
+   - （推奨）`npx wrangler secret put STRIPE_SECRET_KEY`（Webhook到着前の画面表示フォールバック用）
+   - （任意）`npx wrangler secret put RESEND_API_KEY`（購入者メールへキー自動送信）
 
-### レールA：RapidAPI Studio（最優先・集客〜銀行振込まで完全無人）
-1. [RapidAPI Provider Studio](https://rapidapi.com/studio) で無料アカウントを作成し、「Add API Project」→ **OpenAPIインポート** を選択。
-2. `.oracle-credentials.txt` の `OPENAPI_IMPORT_URL`（`https://<あなたのURL>/openapi.json`）を貼り付けてインポート（全エンドポイントが自動生成されます）。
-3. Settings → **Firewall / Security** で、`X-RapidAPI-Proxy-Secret` に `.oracle-credentials.txt` の `RAPIDAPI_PROXY_SECRET` を設定（これでRapidAPI課金経由のみ自動通過し、直接アクセスは無料枠超過でHTTP 402になります）。
-4. Monetize タブでプラン設定（例：Basic 無料月20回 / Pro 月額$9.99 500回＋超過$0.03/回 / Ultra 月額$49 5,000回）。
-5. Payout Settings に日本の銀行口座（またはPayPal/Wise）を登録し、APIを **Public** に公開。
-   - **これ以降、検索・決済・請求・月末の口座振込まですべてRapidAPIが自動処理します。**
+### 2. RapidAPI Studio（検索・決済・口座振込の全自動化）
+1. OpenAPIインポートURL: `https://<あなたのURL>/openapi.json`（`/v1/resolve` と `/v1/tools/execute` が自動取込されます）
+2. Security: `X-RapidAPI-Proxy-Secret` に `.oracle-credentials.txt` の `RAPIDAPI_PROXY_SECRET` を設定
+3. `wrangler.toml` の `RAPIDAPI_LISTING_URL` に公開URLを記入
 
-### レールB：Apify Store（Pay-Per-Event 従量自動課金）
-1. 同梱の `apify-actor/` フォルダを [Apify Console](https://console.apify.com/) へアップロード（またはGitHub連携）。
-2. Actor環境変数に `ORACLE_URL` と `APIFY_PROXY_SECRET` を設定。
-3. Store公開時に **Pay-Per-Event（1解決あたり $0.03）** を選択し、出金先口座を登録。
+### 3. Apify Store（Pay-Per-Event 解決成功時のみ従量課金）
+1. `apify-actor/` をデプロイし、環境変数 `ORACLE_URL` と `APIFY_PROXY_SECRET` を設定
+2. Pay-Per-Event のイベント名を `oracle-resolution`（$0.03）に設定
 
-### レールC：MCPディレクトリ登録（AIエージェント直接発見レール）
-- 公開URLの `https://<あなたのURL>/mcp` と `/.well-known/mcp.json` を、GitHubの `awesome-mcp-servers`・Smithery・Glama等の無料MCPディレクトリへ1回登録しておくと、Claude / Cursor / 自律エージェントがエラー解決ツールとして自動発見します。
-- 無料お試し枠（1日5回）を超えると自動で **HTTP 402 Payment Required**（RapidAPI / Stripe / x402決済先URL入りJSON）を返却します。
+### 4. Programmatic SEO ＆ MCP 自動流入
+1. **Google Search Console** に `https://<あなたのURL>/sitemap.xml` を登録（D1にパッチが追加されるたびに `/fixes/{eco}/{slug}` が自動公開されます）
+2. **MCPディレクトリ**（Smithery / Glama / `awesome-mcp-servers`）へ `https://<あなたのURL>/mcp` と `https://<あなたのURL>/.well-known/mcp.json` を登録
+
+### 5. x402（自律エージェント直接USDC決済）
+`wrangler.toml` に受取アドレス `X402_PAY_TO_ADDRESS` を記入すると、`X-PAYMENT` ヘッダによる自動課金検証（Facilitator検証＋リプレイ防止）が有効になります。
 
 ---
 
-## STEP 3：自己増殖ディープ・ハーベスターを無人で回す（任意・無料）
+## D. 運用時の確認コマンド
 
-本フォルダをあなたのGitHubリポジトリ（PublicならGitHub Actions完全無料）へPushし、リポジトリの **Settings → Secrets and variables → Actions** に以下3つを登録します。
+```bash
+# ローカル型チェック
+npm run typecheck
 
-- `ORACLE_URL`（`.oracle-credentials.txt` の `PUBLIC_BASE_URL`）
-- `INGEST_SECRET`（`.oracle-credentials.txt` の `INGEST_SECRET`）
-- `GEMINI_API_KEY`（Google AI Studioの無料APIキー）
+# 統合テストスイート実行（D1/FTS5/全課金レール/日本語正規化/JPツール/淘汰ループ）
+npm test
 
-これで毎日JST 12:00にGitHub Actionsが自動起動し、**「他人のAIが叩いて未解決だったエラー需要キュー」と「主要OSSの最新リリース破壊的変更」を無人で解決・検証してD1へ蓄積**し続けます。
-
----
-
-## 利益が出てからの有料移行基準
-
-- **月間売上 0円〜3万円：** 完全無料枠（Cloudflare Workers Free + D1 Free + GitHub Actions Free + Gemini Free）のまま **固定費0円** で運用。
-- **月間売上 3万円突破・日次アクセス急増時：** Cloudflare Workers Paid（月5ドル）へアップグレードし、リクエスト上限とD1容量を拡張。
+# 既存本番D1の安全なマイグレーションのみ再実行
+npm run db:migrate:remote
+```
