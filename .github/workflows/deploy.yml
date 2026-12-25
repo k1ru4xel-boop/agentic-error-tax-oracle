@@ -3,6 +3,8 @@ name: Auto-Test, Migrate D1 & Deploy to Cloudflare
 on:
   push:
     branches: ["main"]
+  pull_request:
+    branches: ["main"]
   workflow_dispatch:
 
 jobs:
@@ -17,22 +19,27 @@ jobs:
       - run: npm ci
       - run: npm run typecheck
       - run: npm test
-      - name: Migrate D1 & Sync Seeds
-        if: ${{ secrets.CLOUDFLARE_API_TOKEN != '' }}
+      - name: Migrate D1, Sync Seeds & Deploy Worker (on main when CLOUDFLARE_API_TOKEN is set)
+        if: github.ref == 'refs/heads/main'
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
         run: |
+          if [ -z "${CLOUDFLARE_API_TOKEN:-}" ]; then
+            echo "CLOUDFLARE_API_TOKEN secret is not set yet; skipping remote D1 migration and Cloudflare deploy."
+            exit 0
+          fi
           npm run db:migrate:remote
           npx wrangler d1 execute error_oracle_db --remote --file=./seed_patches.sql
           npm run db:migrate:remote
-      - name: Deploy Cloudflare Worker
-        if: ${{ secrets.CLOUDFLARE_API_TOKEN != '' }}
-        env:
-          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-        run: npx wrangler deploy
+          npx wrangler deploy
       - name: Verify Live Endpoints
-        if: ${{ secrets.ORACLE_URL != '' }}
+        if: github.ref == 'refs/heads/main'
         env:
           ORACLE_URL: ${{ secrets.ORACLE_URL }}
           RAPIDAPI_PROXY_SECRET: ${{ secrets.RAPIDAPI_PROXY_SECRET }}
-        run: node scripts/verify-prod.mjs "$ORACLE_URL" "$RAPIDAPI_PROXY_SECRET"
+        run: |
+          if [ -z "${ORACLE_URL:-}" ]; then
+            echo "ORACLE_URL secret is not set yet; skipping live smoke check."
+            exit 0
+          fi
+          node scripts/verify-prod.mjs "$ORACLE_URL" "${RAPIDAPI_PROXY_SECRET:-}"
