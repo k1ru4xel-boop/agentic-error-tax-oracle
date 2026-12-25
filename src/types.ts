@@ -9,6 +9,7 @@ export interface Env {
   STRIPE_PAYMENT_LINK?: string;
   X402_PAY_TO_ADDRESS?: string;
   X402_NETWORK?: string;
+  X402_FACILITATOR_URL?: string;
 
   // Secrets (wrangler secret put で登録)
   ADMIN_TOKEN?: string;            // 管理ダッシュボード＆手動実行認証
@@ -18,11 +19,15 @@ export interface Env {
   GEMINI_API_KEY?: string;         // 任意：無料枠LLMで未知エラー・Issueから最小パッチ自動抽出
   GITHUB_TOKEN?: string;           // 任意：GitHub API上限を60/h -> 5000/hへ拡張
   STRIPE_WEBHOOK_SECRET?: string;  // 任意：直接Stripe課金時のAPIキー自動発行用
+  STRIPE_SECRET_KEY?: string;      // 任意：Checkout完了画面での即時APIキー照会フォールバック用
+  RESEND_API_KEY?: string;         // 任意：Stripe決済完了時に購入者へAPIキーを自動メール送信
+  MAIL_FROM?: string;              // 任意：送信元メールアドレス (例: Oracle <noreply@yourdomain.com>)
 }
 
 export interface ErrorPatchRow {
   id: number;
   fingerprint: string;
+  slug: string;
   ecosystem: string;
   package_name: string;
   version_range: string;
@@ -35,9 +40,13 @@ export interface ErrorPatchRow {
   keywords: string;
   confidence: number;
   verified: number;
+  lifecycle: string;
   source_url: string;
   avg_tokens_saved: number;
   hit_count: number;
+  feedback_pos: number;
+  feedback_neg: number;
+  last_hit_at: number;
   created_at: number;
   updated_at: number;
 }
@@ -51,6 +60,10 @@ export interface QueueRow {
   normalized_error: string;
   raw_sample: string;
   demand_count: number;
+  unique_callers: number;
+  attempt_count: number;
+  next_retry_at: number;
+  last_error_note: string;
   status: string;
   first_seen_at: number;
   last_seen_at: number;

@@ -1,12 +1,15 @@
-import { Env } from "./types";
 import {
   authenticateRequest,
   buildPaymentRequiredResponse,
+  buildQuotaChargeStatement,
+  recordExplicitFeedback,
   resolveErrorCore,
 } from "./resolver";
+import { executePromotedTool, PROMOTED_TOOL_CATALOG } from "./tools";
+import { Env } from "./types";
 import { jsonResponse } from "./utils";
 
-export async function handleMcpRpc(request: Request, env: Env): Promise<Response> {
+export async function handleMcpRpc(request: Request, env: Env, ctx?: ExecutionContext): Promise<Response> {
   const rpc = (await request.json().catch(() => null)) as {
     id?: string | number | null;
     method?: string;
@@ -20,6 +23,67 @@ export async function handleMcpRpc(request: Request, env: Env): Promise<Response
     );
   }
 
+  const toolDefinitions = [
+    {
+      name: "resolve_runtime_error",
+      description:
+        "Instant deterministic fix patch for breaking library changes, runtime errors, and Japanese API quirks. No-Cure-No-Pay: quota is charged only when a verified match is returned.",
+      inputSchema: {
+        type: "object",
+        required: ["error_message"],
+        properties: {
+          error_message: { type: "string", description: "Raw error message or stack trace snippet" },
+          ecosystem: { type: "string", description: "node | python | cloudflare | jp-api | web" },
+          package_name: { type: "string", description: "Library or API name (e.g. next, stripe, pydantic, paypay-opa)" },
+          package_version: { type: "string", description: "Optional semver version" },
+          error_code: { type: "string", description: "Optional error code" },
+        },
+      },
+    },
+    {
+      name: "execute_jp_m2m_tool",
+      description: `Execute deterministic Japanese business & API micro-tools (${PROMOTED_TOOL_CATALOG.map((t) => t.name).join(", ")}). Eliminates LLM math/encoding/signature hallucinations.`,
+      inputSchema: {
+        type: "object",
+        required: ["tool", "params"],
+        properties: {
+          tool: {
+            type: "string",
+            enum: PROMOTED_TOOL_CATALOG.map((t) => t.name),
+            description: "Deterministic tool name",
+          },
+          params: {
+            type: "object",
+            description: "Tool-specific parameters (e.g. invoice_number, api_key/api_secret/request_uri, channel_secret/raw_body, currency/amount, keyword, date/text)",
+          },
+        },
+      },
+    },
+    {
+      name: "list_breaking_changes",
+      description: "List verified breaking changes and migration summaries for a package or ecosystem.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          package_name: { type: "string" },
+          ecosystem: { type: "string" },
+        },
+      },
+    },
+    {
+      name: "submit_resolution_feedback",
+      description: "Report whether a returned resolution_id actually fixed the issue (improves patch ranking & culls stale fixes).",
+      inputSchema: {
+        type: "object",
+        required: ["resolution_id", "helpful"],
+        properties: {
+          resolution_id: { type: "string" },
+          helpful: { type: "boolean" },
+        },
+      },
+    },
+  ];
+
   // Discovery methods are always free so AI agents & MCP directories can index the oracle
   if (rpc.method === "initialize") {
     return jsonResponse({
@@ -27,8 +91,21 @@ export async function handleMcpRpc(request: Request, env: Env): Promise<Response
       id: rpc.id ?? null,
       result: {
         protocolVersion: "2024-11-05",
-        serverInfo: { name: "agentic-error-tax-oracle", version: "1.0.0" },
+        serverInfo: { name: "agentic-error-tax-oracle", version: "2.0.0" },
         capabilities: { tools: {} },
+      },
+    });
+  }
+
+  if (rpc.method === "server/discover") {
+    return jsonResponse({
+      jsonrpc: "2.0",
+      id: rpc.id ?? null,
+      result: {
+        protocolVersion: "2026-07-28",
+        serverInfo: { name: "agentic-error-tax-oracle", version: "2.0.0" },
+        capabilities: { tools: {} },
+        tools: toolDefinitions,
       },
     });
   }
@@ -38,35 +115,7 @@ export async function handleMcpRpc(request: Request, env: Env): Promise<Response
       jsonrpc: "2.0",
       id: rpc.id ?? null,
       result: {
-        tools: [
-          {
-            name: "resolve_runtime_error",
-            description:
-              "Instant deterministic fix patch for breaking library changes, runtime errors, and Japanese API quirks (Next.js, React, Cloudflare, Stripe, Pydantic, FastAPI, LINE, Rakuten, PayPay, jGrants). Saves 3,000-8,000 LLM debugging tokens per call.",
-            inputSchema: {
-              type: "object",
-              required: ["error_message"],
-              properties: {
-                error_message: { type: "string", description: "Raw error message or stack trace snippet" },
-                ecosystem: { type: "string", description: "node | python | cloudflare | jp-api | web" },
-                package_name: { type: "string", description: "Library or API name (e.g. next, stripe, pydantic, line-messaging-api)" },
-                package_version: { type: "string", description: "Optional semver version" },
-                error_code: { type: "string", description: "Optional error code" },
-              },
-            },
-          },
-          {
-            name: "list_breaking_changes",
-            description: "List verified breaking changes and migration patches for a specific package or ecosystem.",
-            inputSchema: {
-              type: "object",
-              properties: {
-                package_name: { type: "string" },
-                ecosystem: { type: "string" },
-              },
-            },
-          },
-        ],
+        tools: toolDefinitions,
       },
     });
   }
@@ -75,9 +124,42 @@ export async function handleMcpRpc(request: Request, env: Env): Promise<Response
     const toolName = rpc.params?.name;
     const args = rpc.params?.arguments || {};
 
+    if (toolName === "submit_resolution_feedback") {
+      const resolutionId = String(args.resolution_id || "").trim();
+      if (!resolutionId) {
+        return jsonResponse({
+          jsonrpc: "2.0",
+          id: rpc.id ?? null,
+          result: { isError: true, content: [{ type: "text", text: "resolution_id is required" }] },
+        });
+      }
+      const res = await recordExplicitFeedback(env, resolutionId, Boolean(args.helpful));
+      return jsonResponse({
+        jsonrpc: "2.0",
+        id: rpc.id ?? null,
+        result: { content: [{ type: "text", text: JSON.stringify(res) }] },
+      });
+    }
+
     const auth = await authenticateRequest(request, env);
     if (!auth.allowed) {
-      return buildPaymentRequiredResponse(env);
+      await env.DB.prepare(
+        "INSERT INTO billing_events (rail, endpoint, caller_hash, matched, tokens_saved, created_at) VALUES ('blocked_402', ?, ?, 0, 0, ?)"
+      )
+        .bind(`/mcp:${toolName || "unknown"}`, auth.callerHash, Math.floor(Date.now() / 1000))
+        .run();
+
+      // MCPクライアントがHTTP 402でクラッシュせず、エージェントが課金URLを読み取れるようにJSON-RPC isErrorで返却
+      const payResp = buildPaymentRequiredResponse(env, auth.paymentError);
+      const payText = await payResp.text();
+      return jsonResponse({
+        jsonrpc: "2.0",
+        id: rpc.id ?? null,
+        result: {
+          isError: true,
+          content: [{ type: "text", text: payText }],
+        },
+      });
     }
 
     if (toolName === "resolve_runtime_error") {
@@ -90,8 +172,9 @@ export async function handleMcpRpc(request: Request, env: Env): Promise<Response
           package_version: String(args.package_version || ""),
           error_code: String(args.error_code || ""),
         },
-        auth.rail,
-        "/mcp:resolve_runtime_error"
+        auth,
+        "/mcp:resolve_runtime_error",
+        ctx
       );
 
       return jsonResponse({
@@ -103,11 +186,33 @@ export async function handleMcpRpc(request: Request, env: Env): Promise<Response
       });
     }
 
+    if (toolName === "execute_jp_m2m_tool") {
+      const execRes = await executePromotedTool(
+        env,
+        {
+          tool: String(args.tool || ""),
+          params: (args.params as Record<string, unknown>) || {},
+        },
+        auth
+      );
+      return jsonResponse({
+        jsonrpc: "2.0",
+        id: rpc.id ?? null,
+        result: {
+          isError: !execRes.ok,
+          content: [{ type: "text", text: JSON.stringify(execRes.body, null, 2) }],
+        },
+      });
+    }
+
     if (toolName === "list_breaking_changes") {
       const pkg = String(args.package_name || "").toLowerCase();
       const eco = String(args.ecosystem || "").toLowerCase();
-      let sql =
-        "SELECT ecosystem, package_name, version_range, error_code, root_cause, fix_summary, patch_code, workaround_cmd FROM error_patches WHERE verified = 1";
+      const isPaid = auth.rail !== "free";
+      const cols = isPaid
+        ? "ecosystem, package_name, version_range, error_code, root_cause, fix_summary, patch_code, workaround_cmd, lifecycle"
+        : "ecosystem, package_name, version_range, error_code, root_cause, fix_summary, lifecycle";
+      let sql = `SELECT ${cols} FROM error_patches WHERE verified = 1`;
       const binds: unknown[] = [];
       if (pkg) {
         sql += " AND lower(package_name) LIKE ?";
@@ -117,14 +222,37 @@ export async function handleMcpRpc(request: Request, env: Env): Promise<Response
         sql += " AND lower(ecosystem) = ?";
         binds.push(eco);
       }
-      sql += " ORDER BY hit_count DESC LIMIT 20";
+      sql += ` ORDER BY hit_count DESC LIMIT ${isPaid ? 20 : 5}`;
       const rows = await env.DB.prepare(sql).bind(...binds).all();
+
+      const nowSec = Math.floor(Date.now() / 1000);
+      const stmts: D1PreparedStatement[] = [
+        env.DB.prepare(
+          "INSERT INTO billing_events (rail, endpoint, caller_hash, matched, tokens_saved, created_at) VALUES (?, '/mcp:list_breaking_changes', ?, 1, 1000, ?)"
+        ).bind(auth.rail, auth.callerHash, nowSec),
+      ];
+      const charge = buildQuotaChargeStatement(env, auth, true);
+      if (charge) stmts.push(charge);
+      await env.DB.batch(stmts);
 
       return jsonResponse({
         jsonrpc: "2.0",
         id: rpc.id ?? null,
         result: {
-          content: [{ type: "text", text: JSON.stringify({ billing_rail: auth.rail, patches: rows.results || [] }) }],
+          content: [
+            {
+              type: "text",
+              text: JSON.stringify(
+                {
+                  billing_rail: auth.rail,
+                  ...(isPaid ? {} : { notice: "Free tier returns summaries only (max 5). Upgrade via X-API-Key/RapidAPI/x402 for full patch_code." }),
+                  patches: rows.results || [],
+                },
+                null,
+                2
+              ),
+            },
+          ],
         },
       });
     }

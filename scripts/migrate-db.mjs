@@ -1,0 +1,133 @@
+#!/usr/bin/env node
+/**
+ * 既存の v1 Cloudflare D1 (error_oracle_db) をダウンタイム・データ損失なしで
+ * 最新スキーマ（FTS5・ライフサイクル・Stripe冪等性・月次リセット・x402・フィードバック）へ安全移行するスクリプト
+ *
+ * 実行:
+ *   node scripts/migrate-db.mjs           # リモート (--remote) を移行
+ *   node scripts/migrate-db.mjs --local   # ローカル (--local) を移行
+ */
+import { execSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+
+const isLocal = process.argv.includes("--local");
+const targetFlag = isLocal ? "--local" : "--remote";
+const dbName = process.env.D1_DB_NAME || "error_oracle_db";
+
+function runD1Sql(sql) {
+  const tmpFile = path.join(os.tmpdir(), `eto_mig_${Date.now()}_${Math.random().toString(36).slice(2)}.sql`);
+  fs.writeFileSync(tmpFile, sql, "utf-8");
+  try {
+    const out = execSync(`npx wrangler d1 execute ${dbName} ${targetFlag} --file="${tmpFile}" --json`, {
+      encoding: "utf-8",
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    return JSON.parse(out);
+  } finally {
+    try { fs.unlinkSync(tmpFile); } catch {}
+  }
+}
+
+function getColumns(table) {
+  const res = runD1Sql(`PRAGMA table_info(${table});`);
+  const rows = res?.[0]?.results || [];
+  return new Set(rows.map((r) => String(r.name)));
+}
+
+function addColumnIfMissing(table, cols, name, definition) {
+  if (cols.has(name)) return false;
+  console.log(`[migrate] Adding column ${table}.${name}...`);
+  runD1Sql(`ALTER TABLE ${table} ADD COLUMN ${name} ${definition};`);
+  return true;
+}
+
+function main() {
+  console.log(`[migrate] Checking ${dbName} (${targetFlag})...`);
+
+  const patchCols = getColumns("error_patches");
+  if (patchCols.size === 0) {
+    console.log("[migrate] Table error_patches not found. Applying full schema.sql...");
+    execSync(`npx wrangler d1 execute ${dbName} ${targetFlag} --file=./schema.sql`, { stdio: "inherit" });
+    return;
+  }
+
+  addColumnIfMissing("error_patches", patchCols, "slug", "TEXT DEFAULT ''");
+  addColumnIfMissing("error_patches", patchCols, "lifecycle", "TEXT NOT NULL DEFAULT 'seed'");
+  addColumnIfMissing("error_patches", patchCols, "feedback_pos", "INTEGER NOT NULL DEFAULT 0");
+  addColumnIfMissing("error_patches", patchCols, "feedback_neg", "INTEGER NOT NULL DEFAULT 0");
+  addColumnIfMissing("error_patches", patchCols, "last_hit_at", "INTEGER DEFAULT 0");
+
+  const queueCols = getColumns("unknown_error_queue");
+  addColumnIfMissing("unknown_error_queue", queueCols, "unique_callers", "INTEGER NOT NULL DEFAULT 1");
+  addColumnIfMissing("unknown_error_queue", queueCols, "attempt_count", "INTEGER NOT NULL DEFAULT 0");
+  addColumnIfMissing("unknown_error_queue", queueCols, "next_retry_at", "INTEGER NOT NULL DEFAULT 0");
+  addColumnIfMissing("unknown_error_queue", queueCols, "last_error_note", "TEXT DEFAULT ''");
+
+  const keyCols = getColumns("api_keys");
+  addColumnIfMissing("api_keys", keyCols, "period_start", "INTEGER NOT NULL DEFAULT 0");
+  addColumnIfMissing("api_keys", keyCols, "stripe_checkout_session_id", "TEXT DEFAULT ''");
+
+  const billCols = getColumns("billing_events");
+  addColumnIfMissing("billing_events", billCols, "caller_hash", "TEXT DEFAULT ''");
+  addColumnIfMissing("billing_events", billCols, "fingerprint", "TEXT DEFAULT ''");
+  addColumnIfMissing("billing_events", billCols, "latency_ms", "INTEGER DEFAULT 0");
+
+  console.log("[migrate] Ensuring new tables, triggers, indexes, and FTS5 index...");
+  runD1Sql(`
+    CREATE VIRTUAL TABLE IF NOT EXISTS error_patches_fts USING fts5(
+      package_name,
+      error_code,
+      error_pattern,
+      keywords,
+      root_cause,
+      fix_summary,
+      content='error_patches',
+      content_rowid='id',
+      tokenize='unicode61'
+    );
+    CREATE TRIGGER IF NOT EXISTS error_patches_ai AFTER INSERT ON error_patches BEGIN
+      INSERT INTO error_patches_fts(rowid, package_name, error_code, error_pattern, keywords, root_cause, fix_summary)
+      VALUES (new.id, new.package_name, new.error_code, new.error_pattern, new.keywords, new.root_cause, new.fix_summary);
+    END;
+    CREATE TRIGGER IF NOT EXISTS error_patches_ad AFTER DELETE ON error_patches BEGIN
+      INSERT INTO error_patches_fts(error_patches_fts, rowid, package_name, error_code, error_pattern, keywords, root_cause, fix_summary)
+      VALUES ('delete', old.id, old.package_name, old.error_code, old.error_pattern, old.keywords, old.root_cause, old.fix_summary);
+    END;
+    CREATE TRIGGER IF NOT EXISTS error_patches_au AFTER UPDATE ON error_patches BEGIN
+      INSERT INTO error_patches_fts(error_patches_fts, rowid, package_name, error_code, error_pattern, keywords, root_cause, fix_summary)
+      VALUES ('delete', old.id, old.package_name, old.error_code, old.error_pattern, old.keywords, old.root_cause, old.fix_summary);
+      INSERT INTO error_patches_fts(rowid, package_name, error_code, error_pattern, keywords, root_cause, fix_summary)
+      VALUES (new.id, new.package_name, new.error_code, new.error_pattern, new.keywords, new.root_cause, new.fix_summary);
+    END;
+    CREATE TABLE IF NOT EXISTS x402_receipts (
+      payment_hash TEXT PRIMARY KEY,
+      payer TEXT DEFAULT '',
+      amount_atomic TEXT NOT NULL,
+      network TEXT NOT NULL,
+      verified_via TEXT NOT NULL,
+      created_at INTEGER NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS resolution_feedback (
+      resolution_id TEXT PRIMARY KEY,
+      fingerprint TEXT NOT NULL,
+      caller_hash TEXT NOT NULL,
+      outcome TEXT NOT NULL DEFAULT 'pending',
+      created_at INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_patches_slug ON error_patches(ecosystem, slug);
+    CREATE INDEX IF NOT EXISTS idx_patches_lifecycle ON error_patches(verified, lifecycle, hit_count DESC);
+    CREATE INDEX IF NOT EXISTS idx_queue_demand ON unknown_error_queue(status, next_retry_at, demand_count DESC);
+    CREATE INDEX IF NOT EXISTS idx_billing_fp ON billing_events(fingerprint, created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_feedback_fp ON resolution_feedback(fingerprint, caller_hash, created_at DESC);
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_api_keys_session ON api_keys(stripe_checkout_session_id) WHERE stripe_checkout_session_id != '';
+    UPDATE error_patches SET slug = lower(replace(replace(fingerprint, '_', '-'), ' ', '-')) WHERE slug = '' OR slug IS NULL;
+    UPDATE api_keys SET period_start = created_at WHERE period_start = 0;
+    INSERT INTO error_patches_fts(error_patches_fts) VALUES ('rebuild');
+  `);
+
+  console.log("[migrate] Migration completed cleanly!");
+}
+
+main();

@@ -2,3 +2,4 @@ node_modules/
 .wrangler/
 .oracle-credentials.txt
 .env
+.test-dist/
