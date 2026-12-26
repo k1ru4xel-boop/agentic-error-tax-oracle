@@ -149,33 +149,8 @@ async function main() {
   addColumnIfMissing("billing_events", billCols, "fingerprint", "TEXT DEFAULT ''");
   addColumnIfMissing("billing_events", billCols, "latency_ms", "INTEGER DEFAULT 0");
 
-  console.log("[migrate] Ensuring new tables, triggers, indexes, and FTS5 index...");
+  console.log("[migrate] Ensuring new tables, indexes, backfills, FTS5 rebuild, and sync triggers...");
   runD1BatchFile(`
-    CREATE VIRTUAL TABLE IF NOT EXISTS error_patches_fts USING fts5(
-      package_name,
-      error_code,
-      error_pattern,
-      keywords,
-      root_cause,
-      fix_summary,
-      content='error_patches',
-      content_rowid='id',
-      tokenize='unicode61'
-    );
-    CREATE TRIGGER IF NOT EXISTS error_patches_ai AFTER INSERT ON error_patches BEGIN
-      INSERT INTO error_patches_fts(rowid, package_name, error_code, error_pattern, keywords, root_cause, fix_summary)
-      VALUES (new.id, new.package_name, new.error_code, new.error_pattern, new.keywords, new.root_cause, new.fix_summary);
-    END;
-    CREATE TRIGGER IF NOT EXISTS error_patches_ad AFTER DELETE ON error_patches BEGIN
-      INSERT INTO error_patches_fts(error_patches_fts, rowid, package_name, error_code, error_pattern, keywords, root_cause, fix_summary)
-      VALUES ('delete', old.id, old.package_name, old.error_code, old.error_pattern, old.keywords, old.root_cause, old.fix_summary);
-    END;
-    CREATE TRIGGER IF NOT EXISTS error_patches_au AFTER UPDATE ON error_patches BEGIN
-      INSERT INTO error_patches_fts(error_patches_fts, rowid, package_name, error_code, error_pattern, keywords, root_cause, fix_summary)
-      VALUES ('delete', old.id, old.package_name, old.error_code, old.error_pattern, old.keywords, old.root_cause, old.fix_summary);
-      INSERT INTO error_patches_fts(rowid, package_name, error_code, error_pattern, keywords, root_cause, fix_summary)
-      VALUES (new.id, new.package_name, new.error_code, new.error_pattern, new.keywords, new.root_cause, new.fix_summary);
-    END;
     CREATE TABLE IF NOT EXISTS x402_receipts (
       payment_hash TEXT PRIMARY KEY,
       payer TEXT DEFAULT '',
@@ -197,9 +172,42 @@ async function main() {
     CREATE INDEX IF NOT EXISTS idx_billing_fp ON billing_events(fingerprint, created_at DESC);
     CREATE INDEX IF NOT EXISTS idx_feedback_fp ON resolution_feedback(fingerprint, caller_hash, created_at DESC);
     CREATE UNIQUE INDEX IF NOT EXISTS idx_api_keys_session ON api_keys(stripe_checkout_session_id) WHERE stripe_checkout_session_id != '';
-    UPDATE error_patches SET slug = lower(replace(replace(fingerprint, '_', '-'), ' ', '-')) WHERE slug = '' OR slug IS NULL;
+
+    DROP TRIGGER IF EXISTS error_patches_ai;
+    DROP TRIGGER IF EXISTS error_patches_ad;
+    DROP TRIGGER IF EXISTS error_patches_au;
+    DROP TABLE IF EXISTS error_patches_fts;
+
+    UPDATE error_patches SET slug = lower(replace(replace(fingerprint, 'seed_', ''), '_', '-')) WHERE slug = '' OR slug IS NULL;
     UPDATE api_keys SET period_start = created_at WHERE period_start = 0;
+
+    CREATE VIRTUAL TABLE error_patches_fts USING fts5(
+      package_name,
+      error_code,
+      error_pattern,
+      keywords,
+      root_cause,
+      fix_summary,
+      content='error_patches',
+      content_rowid='id',
+      tokenize='unicode61'
+    );
     INSERT INTO error_patches_fts(error_patches_fts) VALUES ('rebuild');
+
+    CREATE TRIGGER error_patches_ai AFTER INSERT ON error_patches BEGIN
+      INSERT INTO error_patches_fts(rowid, package_name, error_code, error_pattern, keywords, root_cause, fix_summary)
+      VALUES (new.id, new.package_name, new.error_code, new.error_pattern, new.keywords, new.root_cause, new.fix_summary);
+    END;
+    CREATE TRIGGER error_patches_ad AFTER DELETE ON error_patches BEGIN
+      INSERT INTO error_patches_fts(error_patches_fts, rowid, package_name, error_code, error_pattern, keywords, root_cause, fix_summary)
+      VALUES ('delete', old.id, old.package_name, old.error_code, old.error_pattern, old.keywords, old.root_cause, old.fix_summary);
+    END;
+    CREATE TRIGGER error_patches_au AFTER UPDATE ON error_patches BEGIN
+      INSERT INTO error_patches_fts(error_patches_fts, rowid, package_name, error_code, error_pattern, keywords, root_cause, fix_summary)
+      VALUES ('delete', old.id, old.package_name, old.error_code, old.error_pattern, old.keywords, old.root_cause, old.fix_summary);
+      INSERT INTO error_patches_fts(rowid, package_name, error_code, error_pattern, keywords, root_cause, fix_summary)
+      VALUES (new.id, new.package_name, new.error_code, new.error_pattern, new.keywords, new.root_cause, new.fix_summary);
+    END;
   `);
 
   console.log("[migrate] Migration completed cleanly!");
