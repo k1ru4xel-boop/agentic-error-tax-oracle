@@ -7,7 +7,7 @@
  *   node scripts/migrate-db.mjs           # リモート (--remote) を移行
  *   node scripts/migrate-db.mjs --local   # ローカル (--local) を移行
  */
-import { execSync } from "node:child_process";
+import { execSync, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -42,23 +42,67 @@ async function ensureCloudflareAccountId() {
   }
 }
 
-function runD1Sql(sql) {
-  const tmpFile = path.join(os.tmpdir(), `eto_mig_${Date.now()}_${Math.random().toString(36).slice(2)}.sql`);
-  fs.writeFileSync(tmpFile, sql, "utf-8");
+function parseWranglerJson(stdoutText) {
+  const trimmed = String(stdoutText || "").trim();
+  if (!trimmed) {
+    throw new Error("Wrangler D1 command returned empty output");
+  }
   try {
-    const out = execSync(`npx wrangler d1 execute ${dbName} ${targetFlag} --yes --file="${tmpFile}" --json`, {
+    return JSON.parse(trimmed);
+  } catch {
+    // Scan candidate '[' or '{' positions in case CLI banners or spinners precede JSON
+    for (let idx = 0; idx < trimmed.length; idx++) {
+      const ch = trimmed[idx];
+      if (ch !== "[" && ch !== "{") continue;
+      if (idx > 0 && trimmed[idx - 1] !== "\n" && trimmed[idx - 1] !== "\r") continue;
+      try {
+        return JSON.parse(trimmed.slice(idx));
+      } catch {
+        // Keep scanning
+      }
+    }
+    const firstBracket = trimmed.indexOf("[");
+    if (firstBracket >= 0) {
+      return JSON.parse(trimmed.slice(firstBracket));
+    }
+    throw new Error(`Could not parse Wrangler D1 JSON output: ${trimmed.slice(0, 300)}`);
+  }
+}
+
+function runD1Command(sql) {
+  const res = spawnSync(
+    "npx",
+    ["wrangler", "d1", "execute", dbName, targetFlag, "--yes", "--command", sql, "--json"],
+    {
       encoding: "utf-8",
       stdio: ["ignore", "pipe", "pipe"],
       env: process.env,
+      shell: process.platform === "win32",
+    }
+  );
+  if (res.status !== 0) {
+    throw new Error(
+      `Wrangler D1 command failed (${res.status}): ${res.stderr || res.stdout || "unknown error"}`
+    );
+  }
+  return parseWranglerJson(res.stdout);
+}
+
+function runD1BatchFile(sql) {
+  const tmpFile = path.join(os.tmpdir(), `eto_mig_${Date.now()}_${Math.random().toString(36).slice(2)}.sql`);
+  fs.writeFileSync(tmpFile, sql, "utf-8");
+  try {
+    execSync(`npx wrangler d1 execute ${dbName} ${targetFlag} --yes --file="${tmpFile}"`, {
+      stdio: "inherit",
+      env: process.env,
     });
-    return JSON.parse(out);
   } finally {
     try { fs.unlinkSync(tmpFile); } catch {}
   }
 }
 
 function getColumns(table) {
-  const res = runD1Sql(`PRAGMA table_info(${table});`);
+  const res = runD1Command(`PRAGMA table_info(${table});`);
   const rows = res?.[0]?.results || [];
   return new Set(rows.map((r) => String(r.name)));
 }
@@ -66,7 +110,7 @@ function getColumns(table) {
 function addColumnIfMissing(table, cols, name, definition) {
   if (cols.has(name)) return false;
   console.log(`[migrate] Adding column ${table}.${name}...`);
-  runD1Sql(`ALTER TABLE ${table} ADD COLUMN ${name} ${definition};`);
+  runD1Command(`ALTER TABLE ${table} ADD COLUMN ${name} ${definition};`);
   return true;
 }
 
@@ -106,7 +150,7 @@ async function main() {
   addColumnIfMissing("billing_events", billCols, "latency_ms", "INTEGER DEFAULT 0");
 
   console.log("[migrate] Ensuring new tables, triggers, indexes, and FTS5 index...");
-  runD1Sql(`
+  runD1BatchFile(`
     CREATE VIRTUAL TABLE IF NOT EXISTS error_patches_fts USING fts5(
       package_name,
       error_code,
