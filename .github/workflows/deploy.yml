@@ -57,6 +57,37 @@ jobs:
             echo "Auto-detected CLOUDFLARE_ACCOUNT_ID via /accounts."
           fi
 
+          node -e '
+            const fs = require("node:fs");
+            const token = process.env.CLOUDFLARE_API_TOKEN || "";
+            const acct = process.env.CLOUDFLARE_ACCOUNT_ID || "";
+            const toml = fs.readFileSync("wrangler.toml", "utf-8");
+            const dbMatch = toml.match(/database_id\s*=\s*"([^"]+)"/);
+            const db = dbMatch ? dbMatch[1] : "";
+            const probe = async (label, url, init = {}) => {
+              try {
+                const r = await fetch(url, { ...init, headers: { Authorization: "Bearer " + token, ...(init.headers || {}) } });
+                const j = await r.json().catch(() => ({}));
+                const err = j?.errors?.[0] ? ` code=${j.errors[0].code} msg=${j.errors[0].message}` : "";
+                console.log(`[probe] ${label}: HTTP ${r.status} success=${Boolean(j?.success)}${err}`);
+              } catch (e) {
+                console.log(`[probe] ${label}: error ${e.message}`);
+              }
+            };
+            (async () => {
+              await probe("accounts/tokens/verify", `https://api.cloudflare.com/client/v4/accounts/${acct}/tokens/verify`);
+              if (db) {
+                await probe("d1/metadata", `https://api.cloudflare.com/client/v4/accounts/${acct}/d1/database/${db}`);
+                await probe("d1/query", `https://api.cloudflare.com/client/v4/accounts/${acct}/d1/database/${db}/query`, {
+                  method: "POST",
+                  headers: { "Content-Type": "application/json" },
+                  body: JSON.stringify({ sql: "SELECT 1 AS ok;" })
+                });
+              }
+              await probe("workers/scripts", `https://api.cloudflare.com/client/v4/accounts/${acct}/workers/scripts`);
+            })();
+          '
+
           npm run db:migrate:remote
           npx wrangler d1 execute error_oracle_db --remote --yes --file=./seed_patches.sql
           npm run db:migrate:remote
