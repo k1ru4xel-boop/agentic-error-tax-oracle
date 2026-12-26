@@ -56,6 +56,35 @@ function parseSavedCredentials() {
   return out;
 }
 
+async function ensureCloudflareAccountId() {
+  const token = (process.env.CLOUDFLARE_API_TOKEN || "").trim();
+  if (token) {
+    process.env.CLOUDFLARE_API_TOKEN = token;
+  }
+  const existingAccountId = (process.env.CLOUDFLARE_ACCOUNT_ID || process.env.CF_ACCOUNT_ID || "").trim();
+  if (existingAccountId) {
+    process.env.CLOUDFLARE_ACCOUNT_ID = existingAccountId;
+    return existingAccountId;
+  }
+  if (!token) return "";
+
+  try {
+    const res = await fetch("https://api.cloudflare.com/client/v4/accounts?per_page=5", {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    const data = await res.json();
+    const firstAccountId = data?.result?.[0]?.id ? String(data.result[0].id).trim() : "";
+    if (res.ok && firstAccountId) {
+      process.env.CLOUDFLARE_ACCOUNT_ID = firstAccountId;
+      console.log(`[INFO] Cloudflare Account ID を自動検出しました: ${firstAccountId}`);
+      return firstAccountId;
+    }
+  } catch {
+    // Fall back to wrangler's own config/env handling
+  }
+  return "";
+}
+
 async function main() {
   console.log("====================================================================");
   console.log(`  ⚡ Agentic Error-Tax Oracle v2.0 ${autoMode ? "完全自動デプロイ" : "構築ウィザード"}`);
@@ -66,17 +95,25 @@ async function main() {
   console.log("[0/6] 型チェック・ローカル統合テストを実行中...");
   execSync("npm run typecheck && npm test", { stdio: "inherit" });
 
-  // 1. Cloudflare Login
+  // 1. Cloudflare Login & Account Resolution (supports cfat_ Account API Tokens)
   console.log("\n[1/6] Cloudflare認証を確認中...");
-  const whoami = runCmd("npx wrangler whoami", { allowFail: true });
-  if (!whoami || whoami.includes("not authenticated") || whoami.includes("You are not logged in")) {
-    if (autoMode && !process.env.CLOUDFLARE_API_TOKEN) {
-      console.error("[ERROR] --auto モードでは CLOUDFLARE_API_TOKEN が必要です。");
-      process.exit(1);
-    }
-    if (!process.env.CLOUDFLARE_API_TOKEN) {
+  const resolvedAccountId = await ensureCloudflareAccountId();
+  if (!process.env.CLOUDFLARE_API_TOKEN) {
+    const whoami = runCmd("npx wrangler whoami", { allowFail: true });
+    if (!whoami || whoami.includes("not authenticated") || whoami.includes("You are not logged in")) {
+      if (autoMode) {
+        console.error("[ERROR] --auto モードでは CLOUDFLARE_API_TOKEN が必要です。");
+        process.exit(1);
+      }
       console.log("ブラウザが開きます。Cloudflareへログイン・許可してください。");
       execSync("npx wrangler login", { stdio: "inherit" });
+    }
+  } else if (!resolvedAccountId) {
+    const whoami = runCmd("npx wrangler whoami", { allowFail: true });
+    if (!whoami) {
+      console.warn(
+        "[WARN] CLOUDFLARE_ACCOUNT_ID の自動検出に失敗しました。Account Settings: Read 権限または CLOUDFLARE_ACCOUNT_ID 設定を確認してください。"
+      );
     }
   }
 
@@ -109,7 +146,7 @@ async function main() {
   // 3. Safe Schema Migration + Seed
   console.log("\n[3/6] D1スキーマ構築・無停止マイグレーション＆初期パッチ投入中...");
   execSync("node scripts/migrate-db.mjs", { stdio: "inherit" });
-  execSync("npx wrangler d1 execute error_oracle_db --remote --file=./seed_patches.sql", { stdio: "inherit" });
+  execSync("npx wrangler d1 execute error_oracle_db --remote --yes --file=./seed_patches.sql", { stdio: "inherit" });
   execSync("node scripts/migrate-db.mjs", { stdio: "inherit" });
 
   // 4. First Deploy & Detect Live URL

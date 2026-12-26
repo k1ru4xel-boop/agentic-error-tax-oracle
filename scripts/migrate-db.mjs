@@ -16,13 +16,40 @@ const isLocal = process.argv.includes("--local");
 const targetFlag = isLocal ? "--local" : "--remote";
 const dbName = process.env.D1_DB_NAME || "error_oracle_db";
 
+async function ensureCloudflareAccountId() {
+  if (isLocal) return;
+  if (process.env.CLOUDFLARE_API_TOKEN) {
+    process.env.CLOUDFLARE_API_TOKEN = process.env.CLOUDFLARE_API_TOKEN.trim();
+  }
+  if (process.env.CLOUDFLARE_ACCOUNT_ID) {
+    process.env.CLOUDFLARE_ACCOUNT_ID = process.env.CLOUDFLARE_ACCOUNT_ID.trim();
+    return;
+  }
+  const token = process.env.CLOUDFLARE_API_TOKEN;
+  if (!token) return;
+  try {
+    const res = await fetch("https://api.cloudflare.com/client/v4/accounts?per_page=5", {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    const data = await res.json();
+    const acctId = data?.result?.[0]?.id;
+    if (acctId) {
+      process.env.CLOUDFLARE_ACCOUNT_ID = acctId;
+      console.log(`[migrate] Auto-detected Cloudflare Account ID (${acctId.slice(0, 6)}...)`);
+    }
+  } catch {
+    // Let wrangler handle fallback auth
+  }
+}
+
 function runD1Sql(sql) {
   const tmpFile = path.join(os.tmpdir(), `eto_mig_${Date.now()}_${Math.random().toString(36).slice(2)}.sql`);
   fs.writeFileSync(tmpFile, sql, "utf-8");
   try {
-    const out = execSync(`npx wrangler d1 execute ${dbName} ${targetFlag} --file="${tmpFile}" --json`, {
+    const out = execSync(`npx wrangler d1 execute ${dbName} ${targetFlag} --yes --file="${tmpFile}" --json`, {
       encoding: "utf-8",
       stdio: ["ignore", "pipe", "pipe"],
+      env: process.env,
     });
     return JSON.parse(out);
   } finally {
@@ -43,13 +70,17 @@ function addColumnIfMissing(table, cols, name, definition) {
   return true;
 }
 
-function main() {
+async function main() {
+  await ensureCloudflareAccountId();
   console.log(`[migrate] Checking ${dbName} (${targetFlag})...`);
 
   const patchCols = getColumns("error_patches");
   if (patchCols.size === 0) {
     console.log("[migrate] Table error_patches not found. Applying full schema.sql...");
-    execSync(`npx wrangler d1 execute ${dbName} ${targetFlag} --file=./schema.sql`, { stdio: "inherit" });
+    execSync(`npx wrangler d1 execute ${dbName} ${targetFlag} --yes --file=./schema.sql`, {
+      stdio: "inherit",
+      env: process.env,
+    });
     return;
   }
 
