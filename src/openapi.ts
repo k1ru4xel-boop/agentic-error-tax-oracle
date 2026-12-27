@@ -8,9 +8,9 @@ export function renderOpenApiSpec(env: Env): Response {
     openapi: "3.1.0",
     info: {
       title: "Agentic Error-Tax Oracle API",
-      version: "2.0.0",
+      version: "2.1.0",
       description:
-        "Deterministic, verified fix patches + executable Japanese business/API M2M tools (Invoice check digit, PayPay OPA HMAC, LINE signature, Stripe JPY zero-decimal, jGrants query builder, Era/Zengin normalizer). No-Cure-No-Pay billing.",
+        "Deterministic, verified fix patches + executable Japanese business/API M2M tools (Invoice check digit, PayPay OPA HMAC, LINE signature, Stripe JPY zero-decimal, jGrants query builder, Era/Zengin normalizer). No-Cure-No-Pay billing across Stripe (Pro & Credit Packs), x402 v1/v2 (Base USDC), Apify Store, and RapidAPI.",
     },
     servers: [{ url: baseUrl }],
     paths: {
@@ -41,11 +41,11 @@ export function renderOpenApiSpec(env: Env): Response {
           },
           responses: {
             "200": {
-              description: "Verified patch or queued fingerprint (miss does not consume quota)",
+              description: "Verified patch or queued fingerprint (miss does not consume quota or settle x402)",
               content: { "application/json": { schema: { type: "object" } } },
             },
             "402": {
-              description: "Free sandbox quota exceeded; payment required via RapidAPI, Stripe, or x402",
+              description: "Free sandbox quota exceeded; payment required via Stripe, x402 (PAYMENT-REQUIRED), Apify, or RapidAPI",
             },
           },
         },
@@ -115,6 +115,55 @@ export function renderOpenApiSpec(env: Env): Response {
           responses: { "200": { description: "List of verified patches" } },
         },
       },
+      "/v1/checkout/session": {
+        post: {
+          operationId: "createStripeCheckoutSession",
+          summary: "Create a Stripe Checkout URL for a Monthly Pro API Key or One-Time Credit Pack",
+          requestBody: {
+            required: false,
+            content: {
+              "application/json": {
+                schema: {
+                  type: "object",
+                  properties: {
+                    plan: { type: "string", enum: ["pro", "credits"], default: "pro" },
+                    currency: { type: "string", enum: ["jpy", "usd"], default: "usd" },
+                    email: { type: "string" },
+                  },
+                },
+              },
+            },
+          },
+          responses: {
+            "200": { description: "Checkout URL payload" },
+            "503": { description: "Stripe checkout not yet configured" },
+          },
+        },
+      },
+      "/v1/keys/usage": {
+        get: {
+          operationId: "getApiKeyUsage",
+          summary: "Inspect remaining calls and plan status for an X-API-Key",
+          responses: {
+            "200": { description: "Key usage and remaining quota" },
+            "401": { description: "Missing or invalid API key" },
+          },
+        },
+      },
+      "/v1/billing/portal": {
+        post: {
+          operationId: "createBillingPortalSession",
+          summary: "Create a Stripe Customer Portal URL to manage subscription/payment method",
+          responses: { "200": { description: "Stripe Customer Portal session URL" } },
+        },
+      },
+      "/api/v1/catalog": {
+        get: {
+          operationId: "getPricingCatalog",
+          summary: "Machine-readable pricing catalog and enabled payment rails",
+          responses: { "200": { description: "Pricing catalog JSON" } },
+        },
+      },
       "/v1/stats": {
         get: {
           operationId: "getOracleStats",
@@ -134,10 +183,15 @@ export function renderLlmsTxt(env: Env): Response {
     `> Deterministic verified code-patch oracle & Japanese M2M execution tools for autonomous AI coding agents and CI/CD pipelines. (No-Cure-No-Pay billing)`,
     ``,
     `## Endpoints`,
-    `- POST ${baseUrl}/v1/resolve : Submit { error_message, ecosystem, package_name } -> returns verified minimal code fix JSON (cache miss does NOT consume quota)`,
+    `- POST ${baseUrl}/v1/resolve : Submit { error_message, ecosystem, package_name } -> returns verified minimal code fix JSON (cache miss does NOT consume quota or settle x402)`,
     `- POST ${baseUrl}/v1/tools/execute : Execute deterministic Japanese M2M tools (${PROMOTED_TOOL_CATALOG.map((t) => t.name).join(", ")})`,
     `- POST ${baseUrl}/v1/feedback : Report { resolution_id, helpful } to guide autonomous patch curation`,
-    `- POST ${baseUrl}/mcp : Native Model Context Protocol (MCP) JSON-RPC 2.0 server`,
+    `- POST ${baseUrl}/mcp : Native Model Context Protocol (MCP) Streamable HTTP JSON-RPC 2.0 server`,
+    `- GET ${baseUrl}/.well-known/mcp/server-card.json : MCP Server Card (SEP-1649/SEP-2127)`,
+    `- GET ${baseUrl}/.well-known/x402 : x402 v2 machine payment discovery manifest`,
+    `- GET ${baseUrl}/api/v1/catalog : Pricing & payment-rails catalog (Stripe, x402, Apify, RapidAPI)`,
+    `- POST ${baseUrl}/v1/checkout/session : Create Stripe Pro / Credit Pack checkout link`,
+    `- GET ${baseUrl}/v1/keys/usage : Check API key remaining quota`,
     `- GET ${baseUrl}/openapi.json : OpenAPI 3.1 specification`,
     `- GET ${baseUrl}/sitemap.xml : Index of all verified fix pages`,
     `- GET ${baseUrl}/v1/stats : Live token-savings telemetry`,

@@ -1,0 +1,12 @@
+# Smithery MCP directory configuration (remote Streamable HTTP transport)
+startCommand:
+  type: http
+  url: https://agentic-error-tax-oracle.aros-k1ru4xel.workers.dev/mcp
+  configSchema:
+    type: object
+    required: []
+    properties:
+      apiKey:
+        type: string
+        title: API Key (Optional)
+        description: Optional Stripe Pro/Credits X-API-Key (leave blank for free daily sandbox quota)

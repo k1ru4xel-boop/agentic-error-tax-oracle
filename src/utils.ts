@@ -118,6 +118,22 @@ export function generateSecureKey(prefix = "eto_pro_"): string {
   return prefix + Array.from(bytes).map((b) => b.toString(16).padStart(2, "0")).join("");
 }
 
+export function encodeBase64Json(obj: unknown): string {
+  const bytes = new TextEncoder().encode(JSON.stringify(obj));
+  let bin = "";
+  for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+  return btoa(bin);
+}
+
+export function decodeBase64Utf8(b64: string): string {
+  const normalized = b64.replace(/-/g, "+").replace(/_/g, "/");
+  const pad = normalized.length % 4 ? "=".repeat(4 - (normalized.length % 4)) : "";
+  const bin = atob(normalized + pad);
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  return new TextDecoder().decode(bytes);
+}
+
 export function jsonResponse(data: unknown, status = 200, extraHeaders: Record<string, string> = {}): Response {
   return new Response(JSON.stringify(data, null, 2), {
     status,
@@ -125,7 +141,9 @@ export function jsonResponse(data: unknown, status = 200, extraHeaders: Record<s
       "Content-Type": "application/json; charset=utf-8",
       "Access-Control-Allow-Origin": "*",
       "Access-Control-Allow-Headers":
-        "Content-Type, Authorization, X-API-Key, X-RapidAPI-Proxy-Secret, X-RapidAPI-User, X-Apify-Secret, X-PAYMENT, X-Admin-Token, X-Ingest-Secret",
+        "Content-Type, Authorization, X-API-Key, X-RapidAPI-Proxy-Secret, X-RapidAPI-User, X-Apify-Secret, X-PAYMENT, PAYMENT-SIGNATURE, Payment-Authorization, X-Admin-Token, X-Ingest-Secret, Mcp-Session-Id",
+      "Access-Control-Expose-Headers":
+        "PAYMENT-REQUIRED, PAYMENT-RESPONSE, X-PAYMENT-RESPONSE, X-Billing-Rail, X-Free-Remaining, X-Payment-Required, X-Price-USD",
       ...extraHeaders,
     },
   });

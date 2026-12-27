@@ -1,0 +1,43 @@
+{
+  "actorSpecification": 1,
+  "fields": {
+    "type": "object",
+    "properties": {
+      "status": {
+        "type": "string",
+        "description": "Operation outcome: resolved, executed, queued_for_autonomous_synthesis, or patch list status."
+      },
+      "resolution_id": {
+        "type": "string",
+        "description": "Unique resolution identifier for explicit helpfulness feedback."
+      },
+      "match_score": {
+        "type": "number",
+        "description": "Match confidence score between 0 and 1."
+      },
+      "billing_rail": {
+        "type": "string",
+        "description": "Authenticated billing rail used by the upstream Oracle."
+      },
+      "resolution": {
+        "type": ["object", "null"],
+        "description": "Verified patch payload including root_cause, fix_summary, patch_code, and workaround_cmd."
+      },
+      "result": {
+        "type": "object",
+        "description": "Deterministic output returned by an executed Japanese M2M tool."
+      }
+    }
+  },
+  "views": {
+    "overview": {
+      "title": "Oracle Result",
+      "transformation": {
+        "fields": ["status", "match_score", "resolution_id", "resolution", "result"]
+      },
+      "display": {
+        "component": "table"
+      }
+    }
+  }
+}

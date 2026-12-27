@@ -2,6 +2,8 @@ import { BillingRail, Env, ErrorPatchRow } from "./types";
 import {
   buildFtsMatchQuery,
   computeErrorFingerprint,
+  decodeBase64Utf8,
+  encodeBase64Json,
   extractKeywords,
   generateSecureKey,
   jsonResponse,
@@ -17,6 +19,19 @@ export interface ResolveInput {
   error_code?: string;
 }
 
+export interface X402PendingSettlement {
+  xPaymentHeader: string;
+  decoded: Record<string, unknown>;
+  x402Version: number;
+  paymentRequirementsV1: Record<string, unknown>;
+  paymentRequirementsV2: Record<string, unknown>;
+  paymentHash: string;
+  payer: string;
+  atomicAmount: string;
+  caip2Network: string;
+  v1Network: string;
+}
+
 export interface AuthResult {
   allowed: boolean;
   rail: BillingRail;
@@ -28,9 +43,83 @@ export interface AuthResult {
   currentFreeCount?: number;
   freeQuota?: number;
   paymentError?: string;
+  x402Pending?: X402PendingSettlement;
 }
 
 const MONTH_SECONDS = 30 * 86400;
+const BASE_USDC = "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913";
+const BASE_SEPOLIA_USDC = "0x036CbD53842c5426634e7929541eC2318f3dCF7e";
+
+export function resolveX402NetworkMeta(networkRaw?: string) {
+  const n = (networkRaw || "base").trim().toLowerCase();
+  if (n === "base-sepolia" || n === "eip155:84532") {
+    return {
+      v1Network: "base-sepolia",
+      caip2: "eip155:84532",
+      asset: BASE_SEPOLIA_USDC,
+      extra: { name: "USDC", version: "2" },
+    };
+  }
+  if (n.includes(":")) {
+    return {
+      v1Network: n === "eip155:8453" ? "base" : n,
+      caip2: n,
+      asset: BASE_USDC,
+      extra: { name: "USD Coin", version: "2" },
+    };
+  }
+  return {
+    v1Network: n,
+    caip2: n === "base" ? "eip155:8453" : n,
+    asset: BASE_USDC,
+    extra: { name: "USD Coin", version: "2" },
+  };
+}
+
+export function buildX402Requirements(env: Env, requestUrl: string) {
+  const baseUrl = (env.PUBLIC_BASE_URL || "https://example.workers.dev").replace(/\/$/, "");
+  const cleanUrl = requestUrl && /^https?:\/\//i.test(requestUrl) ? requestUrl : `${baseUrl}/v1/resolve`;
+  const priceUsd = env.PRICE_PER_CALL_USD || "0.03";
+  const atomicAmount = String(Math.max(1000, Math.round(Number(priceUsd) * 1_000_000)));
+  const net = resolveX402NetworkMeta(env.X402_NETWORK);
+  const payTo = (env.X402_PAY_TO_ADDRESS || "").trim();
+
+  const v1Req = {
+    scheme: "exact",
+    network: net.v1Network,
+    maxAmountRequired: atomicAmount,
+    resource: cleanUrl,
+    description: `ErrorTax Oracle resolution/tool ($${priceUsd} USDC)`,
+    mimeType: "application/json",
+    payTo,
+    maxTimeoutSeconds: 60,
+    asset: net.asset,
+    extra: net.extra,
+  };
+
+  const v2Req = {
+    scheme: "exact",
+    network: net.caip2,
+    amount: atomicAmount,
+    asset: net.asset,
+    payTo,
+    maxTimeoutSeconds: 60,
+    extra: net.extra,
+  };
+
+  const v2HeaderObj = {
+    x402Version: 2,
+    error: "PAYMENT-SIGNATURE header is required",
+    resource: {
+      url: cleanUrl,
+      description: `ErrorTax Oracle M2M resolution or deterministic JP tool ($${priceUsd} USDC)`,
+      mimeType: "application/json",
+    },
+    accepts: [v2Req],
+  };
+
+  return { atomicAmount, net, cleanUrl, payTo, priceUsd, v1Req, v2Req, v2HeaderObj };
+}
 
 function getClientIp(request: Request): string {
   return (
@@ -54,10 +143,14 @@ async function verifyX402Payment(
   xPaymentHeader: string,
   env: Env,
   requestUrl: string
-): Promise<{ valid: boolean; payer?: string; paymentHash?: string; reason?: string }> {
+): Promise<{ valid: boolean; pending?: X402PendingSettlement; reason?: string }> {
   if (!env.X402_PAY_TO_ADDRESS) {
     return { valid: false, reason: "x402 not configured on server" };
   }
+  if (xPaymentHeader.length > 131072) {
+    return { valid: false, reason: "x402 header exceeds max length" };
+  }
+
   const paymentHash = await sha256Hex(xPaymentHeader);
 
   // Replay protection
@@ -70,40 +163,46 @@ async function verifyX402Payment(
 
   let decoded: Record<string, unknown> | null = null;
   try {
-    decoded = JSON.parse(atob(xPaymentHeader)) as Record<string, unknown>;
+    decoded = JSON.parse(decodeBase64Utf8(xPaymentHeader)) as Record<string, unknown>;
   } catch {
     try {
       decoded = JSON.parse(xPaymentHeader) as Record<string, unknown>;
     } catch {
-      return { valid: false, reason: "Malformed X-PAYMENT payload" };
+      return { valid: false, reason: "Malformed x402 payment payload" };
     }
   }
 
-  const priceUsd = Number(env.PRICE_PER_CALL_USD || "0.03");
-  const atomicAmount = String(Math.max(1000, Math.round(priceUsd * 1_000_000)));
-  const network = env.X402_NETWORK || "base";
-  const facilitatorBase = (env.X402_FACILITATOR_URL || "https://x402.org/facilitator").replace(/\/$/, "");
+  if (!decoded || typeof decoded !== "object") {
+    return { valid: false, reason: "Invalid x402 JSON object" };
+  }
 
-  const paymentRequirements = {
-    scheme: "exact",
-    network,
-    maxAmountRequired: atomicAmount,
-    resource: requestUrl,
-    description: "ErrorTax Oracle M2M resolution",
-    mimeType: "application/json",
-    payTo: env.X402_PAY_TO_ADDRESS,
-    maxTimeoutSeconds: 60,
-    asset: "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913", // Base USDC default
-  };
+  const { atomicAmount, net, payTo, v1Req, v2Req } = buildX402Requirements(env, requestUrl);
+  const clientVersion = Number(decoded.x402Version || 1);
+
+  // Client-declared accepted terms must match server terms if provided (anti-tampering)
+  const accepted = decoded.accepted as Record<string, unknown> | undefined;
+  if (accepted && typeof accepted === "object") {
+    if (accepted.payTo && String(accepted.payTo).toLowerCase() !== payTo.toLowerCase()) {
+      return { valid: false, reason: "x402 payTo recipient mismatch" };
+    }
+    const clientAmount = Number(accepted.amount ?? accepted.maxAmountRequired ?? 0);
+    if (clientAmount > 0 && clientAmount < Number(atomicAmount)) {
+      return { valid: false, reason: "x402 payment amount below required price" };
+    }
+  }
+
+  const facilitatorBase = (env.X402_FACILITATOR_URL || "https://x402.org/facilitator").replace(/\/$/, "");
+  const activeReq = clientVersion === 2 ? v2Req : v1Req;
 
   try {
     const verifyRes = await fetch(`${facilitatorBase}/verify`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
-        x402Version: Number(decoded?.x402Version || 1),
+        x402Version: clientVersion,
         paymentHeader: xPaymentHeader,
-        paymentRequirements,
+        paymentPayload: decoded,
+        paymentRequirements: activeReq,
       }),
     });
 
@@ -115,39 +214,101 @@ async function verifyX402Payment(
       return { valid: false, reason: verifyJson.invalidReason || "x402 verification failed" };
     }
 
-    // Settle on facilitator (best effort; fail closed if explicitly failed)
-    const settleRes = await fetch(`${facilitatorBase}/settle`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        x402Version: Number(decoded?.x402Version || 1),
-        paymentHeader: xPaymentHeader,
-        paymentRequirements,
-      }),
-    });
-    if (!settleRes.ok) {
-      return { valid: false, reason: `x402 settle failed (${settleRes.status})` };
-    }
-    const settleJson = (await settleRes.json()) as { success?: boolean; payer?: string };
-    if (settleJson.success === false) {
-      return { valid: false, reason: "x402 settlement rejected" };
-    }
-
-    const payer = settleJson.payer || verifyJson.payer || String(decoded?.payer || "x402_payer");
-    await env.DB.prepare(
-      "INSERT INTO x402_receipts (payment_hash, payer, amount_atomic, network, verified_via, created_at) VALUES (?, ?, ?, ?, 'facilitator', ?)"
-    )
-      .bind(paymentHash, payer.slice(0, 120), atomicAmount, network, Math.floor(Date.now() / 1000))
-      .run();
-
-    return { valid: true, payer, paymentHash };
+    const payer = verifyJson.payer || String(decoded?.payer || "x402_payer");
+    return {
+      valid: true,
+      pending: {
+        xPaymentHeader,
+        decoded,
+        x402Version: clientVersion,
+        paymentRequirementsV1: v1Req,
+        paymentRequirementsV2: v2Req,
+        paymentHash,
+        payer,
+        atomicAmount,
+        caip2Network: net.caip2,
+        v1Network: net.v1Network,
+      },
+    };
   } catch {
     return { valid: false, reason: "x402 facilitator unreachable" };
   }
 }
 
 /**
- * 4つの無人課金レール統合認証（No-Cure-No-Pay対応・月次リセット対応・x402実検証）
+ * Deferred settlement honoring No-Cure-No-Pay: settles ONLY after a cure or tool execution succeeds.
+ */
+export async function settleX402Payment(
+  env: Env,
+  pending?: X402PendingSettlement
+): Promise<{ settled: boolean; headers: Record<string, string>; receipt?: Record<string, unknown>; reason?: string }> {
+  if (!pending) return { settled: true, headers: {} };
+
+  const facilitatorBase = (env.X402_FACILITATOR_URL || "https://x402.org/facilitator").replace(/\/$/, "");
+  const activeReq = pending.x402Version === 2 ? pending.paymentRequirementsV2 : pending.paymentRequirementsV1;
+
+  try {
+    const settleRes = await fetch(`${facilitatorBase}/settle`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        x402Version: pending.x402Version,
+        paymentHeader: pending.xPaymentHeader,
+        paymentPayload: pending.decoded,
+        paymentRequirements: activeReq,
+      }),
+    });
+    if (!settleRes.ok) {
+      return { settled: false, headers: {}, reason: `x402 settle failed (${settleRes.status})` };
+    }
+    const settleJson = (await settleRes.json()) as {
+      success?: boolean;
+      errorReason?: string;
+      payer?: string;
+      transaction?: string;
+    };
+    if (settleJson.success === false) {
+      return { settled: false, headers: {}, reason: settleJson.errorReason || "x402 settlement rejected" };
+    }
+
+    const payer = settleJson.payer || pending.payer || "x402_payer";
+    const txHash = String(settleJson.transaction || "");
+    await env.DB.prepare(
+      "INSERT OR IGNORE INTO x402_receipts (payment_hash, payer, amount_atomic, network, verified_via, tx_hash, created_at) VALUES (?, ?, ?, ?, 'facilitator', ?, ?)"
+    )
+      .bind(
+        pending.paymentHash,
+        payer.slice(0, 120),
+        pending.atomicAmount,
+        pending.caip2Network,
+        txHash.slice(0, 120),
+        Math.floor(Date.now() / 1000)
+      )
+      .run();
+
+    const receipt = {
+      success: true,
+      transaction: txHash,
+      network: pending.caip2Network,
+      payer,
+      amount: pending.atomicAmount,
+    };
+    const encodedReceipt = encodeBase64Json(receipt);
+    return {
+      settled: true,
+      receipt,
+      headers: {
+        "PAYMENT-RESPONSE": encodedReceipt,
+        "X-PAYMENT-RESPONSE": encodedReceipt,
+      },
+    };
+  } catch {
+    return { settled: false, headers: {}, reason: "x402 settle network error" };
+  }
+}
+
+/**
+ * 5つの無人課金レール統合認証（RapidAPI / Apify / Stripe Key & Credits / x402 v1+v2 / Free IP Quota）
  */
 export async function authenticateRequest(request: Request, env: Env): Promise<AuthResult> {
   const clientIp = getClientIp(request);
@@ -169,21 +330,22 @@ export async function authenticateRequest(request: Request, env: Env): Promise<A
     return { allowed: true, rail: "apify", callerHash };
   }
 
-  // Rail 3: Direct Paid API Key (Stripe Webhook自動発行 + 月次自動リセット)
+  // Rail 3: Direct Paid API Key (Stripe Monthly Subscription Auto-Reset + One-Time Credits Pack)
   const apiKey = getBearerOrApiKey(request);
   if (apiKey) {
     const keyRow = await env.DB.prepare(
-      "SELECT monthly_limit, usage_count, period_start, active FROM api_keys WHERE api_key = ?"
+      "SELECT plan, monthly_limit, usage_count, period_start, active FROM api_keys WHERE api_key = ?"
     )
       .bind(apiKey)
-      .first<{ monthly_limit: number; usage_count: number; period_start: number; active: number }>();
+      .first<{ plan: string; monthly_limit: number; usage_count: number; period_start: number; active: number }>();
 
     if (!keyRow || keyRow.active !== 1) {
       return { allowed: false, rail: "blocked_402", callerHash: "invalid_key", remainingFree: 0 };
     }
 
     let effectiveUsage = keyRow.usage_count;
-    if (!keyRow.period_start || nowSec - keyRow.period_start >= MONTH_SECONDS) {
+    // クレジットパック ('credits') は使い切り型のため30日自動リセットしない
+    if (keyRow.plan !== "credits" && (!keyRow.period_start || nowSec - keyRow.period_start >= MONTH_SECONDS)) {
       await env.DB.prepare("UPDATE api_keys SET usage_count = 0, period_start = ? WHERE api_key = ?")
         .bind(nowSec, apiKey)
         .run();
@@ -197,13 +359,13 @@ export async function authenticateRequest(request: Request, env: Env): Promise<A
     return { allowed: false, rail: "blocked_402", callerHash: "quota_exceeded", remainingFree: 0 };
   }
 
-  // Rail 4: x402 Autonomic Machine Micropayment (X-PAYMENT header)
-  const xPayment = request.headers.get("X-PAYMENT");
+  // Rail 4: x402 Autonomic Machine Micropayment (V2 PAYMENT-SIGNATURE + V1 X-PAYMENT)
+  const xPayment = request.headers.get("PAYMENT-SIGNATURE") || request.headers.get("X-PAYMENT");
   if (xPayment) {
     const check = await verifyX402Payment(xPayment, env, request.url);
-    if (check.valid) {
-      const callerHash = (await sha256Hex(`x402:${check.payer || check.paymentHash}`)).slice(0, 16);
-      return { allowed: true, rail: "x402", callerHash };
+    if (check.valid && check.pending) {
+      const callerHash = (await sha256Hex(`x402:${check.pending.payer || check.pending.paymentHash}`)).slice(0, 16);
+      return { allowed: true, rail: "x402", callerHash, x402Pending: check.pending };
     }
     return {
       allowed: false,
@@ -273,44 +435,60 @@ export function buildQuotaChargeStatement(env: Env, auth: AuthResult, isHit: boo
   return null;
 }
 
-export function buildPaymentRequiredResponse(env: Env, paymentError?: string): Response {
-  const baseUrl = (env.PUBLIC_BASE_URL || "").replace(/\/$/, "");
-  const priceUsd = env.PRICE_PER_CALL_USD || "0.03";
-  const atomicAmount = String(Math.max(1000, Math.round(Number(priceUsd) * 1_000_000)));
+export function buildPaymentRequiredResponse(env: Env, paymentError?: string, requestUrl?: string): Response {
+  const baseUrl = (env.PUBLIC_BASE_URL || "https://example.workers.dev").replace(/\/$/, "");
+  const x402Meta = buildX402Requirements(env, requestUrl || `${baseUrl}/v1/resolve`);
+  const hasStripeDynamic = Boolean(env.STRIPE_SECRET_KEY);
+  const stripeProUrl = env.STRIPE_PAYMENT_LINK || (hasStripeDynamic ? `${baseUrl}/v1/checkout/start?plan=pro` : `${baseUrl}/#connect`);
+  const stripeCreditsUrl =
+    env.STRIPE_CREDITS_PAYMENT_LINK ||
+    (hasStripeDynamic ? `${baseUrl}/v1/checkout/start?plan=credits` : `${baseUrl}/#connect`);
+
+  const x402Enabled = Boolean(x402Meta.payTo);
+  const headers: Record<string, string> = {
+    "X-Payment-Required": "true",
+    "X-Price-USD": x402Meta.priceUsd,
+  };
+  if (x402Enabled) {
+    const v2Obj = paymentError ? { ...x402Meta.v2HeaderObj, error: paymentError } : x402Meta.v2HeaderObj;
+    headers["PAYMENT-REQUIRED"] = encodeBase64Json(v2Obj);
+  }
 
   return jsonResponse(
     {
-      error: "Payment Required",
+      error: paymentError || "Payment Required",
       code: "ERR_QUOTA_EXCEEDED_402",
       ...(paymentError ? { payment_error: paymentError } : {}),
+      ...(x402Enabled ? { x402Version: 1, accepts: [x402Meta.v1Req] } : {}),
       economics: {
-        price_per_resolution_usd: Number(priceUsd),
-        billing_policy: "No-Cure-No-Pay: Quota and credits are charged ONLY when a verified match or tool result is returned.",
+        price_per_resolution_usd: Number(x402Meta.priceUsd),
+        billing_policy: "No-Cure-No-Pay: Quota and x402 USDC settlement run ONLY when a verified cure or tool result succeeds.",
         avg_llm_tokens_saved: 4800,
         estimated_token_cost_saved_usd: 0.15,
         roi_note: "Paying $0.03 avoids ~3-8 failed LLM retry loops (~$0.15-$0.50 in tokens).",
       },
       payment_rails: {
-        rapidapi_marketplace: env.RAPIDAPI_LISTING_URL || `${baseUrl}/#connect`,
+        stripe_api_key_checkout: stripeProUrl,
+        stripe_credits_checkout: stripeCreditsUrl,
         apify_store: env.APIFY_ACTOR_URL || null,
-        stripe_api_key_checkout: env.STRIPE_PAYMENT_LINK || `${baseUrl}/#connect`,
-        x402: env.X402_PAY_TO_ADDRESS
+        rapidapi_marketplace: env.RAPIDAPI_LISTING_URL || null,
+        x402: x402Enabled
           ? {
+              version: [1, 2],
               scheme: "exact",
-              network: env.X402_NETWORK || "base",
-              maxAmountRequired: atomicAmount,
-              payTo: env.X402_PAY_TO_ADDRESS,
-              asset: "USDC",
+              network: x402Meta.net.v1Network,
+              caip2_network: x402Meta.net.caip2,
+              maxAmountRequired: x402Meta.atomicAmount,
+              payTo: x402Meta.payTo,
+              asset: x402Meta.net.asset,
               facilitator: env.X402_FACILITATOR_URL || "https://x402.org/facilitator",
+              headers_accepted: ["PAYMENT-SIGNATURE", "X-PAYMENT"],
             }
           : null,
       },
     },
     402,
-    {
-      "X-Payment-Required": "true",
-      "X-Price-USD": priceUsd,
-    }
+    headers
   );
 }
 

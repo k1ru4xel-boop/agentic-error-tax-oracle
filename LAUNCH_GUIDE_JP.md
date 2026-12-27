@@ -31,39 +31,32 @@ npm run setup
 
 ---
 
-## C. 利益回収・集客レールの本番接続（重要）
+## C. 利益回収・集客レールの本番接続（全レール対応）
 
-### 1. Stripe 直接課金（APIキー即時表示＋自動メール送信＋月次リセット）
-Stripe Dashboard で Payment Link を作成し、以下を設定してください：
-1. **支払い完了後のリダイレクトURL（必須）**:
-   `https://<あなたのURL>/v1/checkout/success?session_id={CHECKOUT_SESSION_ID}`
-   → 購入直後に画面へ `eto_pro_...` APIキーとMCP設定JSONが即時表示されます。
-2. **Webhook エンドポイント**:
-   URL: `https://<あなたのURL>/webhook/stripe`
-   購読イベント:
-   - `checkout.session.completed`（初回キー自動発行）
-   - `invoice.payment_succeeded`（毎月の更新時に `usage_count` を自動リセット）
-   - `customer.subscription.deleted`（解約時にキーを自動停止）
-3. **シークレット登録**:
-   - `npx wrangler secret put STRIPE_WEBHOOK_SECRET`
-   - （推奨）`npx wrangler secret put STRIPE_SECRET_KEY`（Webhook到着前の画面表示フォールバック用）
-   - （任意）`npx wrangler secret put RESEND_API_KEY`（購入者メールへキー自動送信）
+### 1. Stripe 直接課金（Pro月額＋クレジットパック＋即時キー＋Billing Portal＋ゆうちょ直入金）
+**最短手順（動的 Checkout）**: Cloudflare Workers Secrets に以下2つを登録するだけで、`/` と `/v1/checkout/start?plan=pro|credits` が即稼働します（`STRIPE_PAYMENT_LINK` 手動作成不要）。
+- `npx wrangler secret put STRIPE_SECRET_KEY`
+- `npx wrangler secret put STRIPE_WEBHOOK_SECRET`（Webhook URL: `https://<あなたのURL>/webhook/stripe`、イベント: `checkout.session.completed`, `invoice.payment_succeeded`, `customer.subscription.deleted`）
+- 任意：`npx wrangler secret put RESEND_API_KEY`（購入者メールへキー自動送信）
 
-### 2. RapidAPI Studio（検索・決済・口座振込の全自動化）
-1. OpenAPIインポートURL: `https://<あなたのURL>/openapi.json`（`/v1/resolve` と `/v1/tools/execute` が自動取込されます）
+> Payment Link を Stripe 上に自動生成したい場合は `STRIPE_SECRET_KEY=sk_live_... npm run setup:rails` を実行すると自動生成＋`wrangler.toml` 反映まで完了します。
+
+### 2. RapidAPI Studio（検索窓口・既存接続済み）
+1. OpenAPIインポートURL: `https://<あなたのURL>/openapi.json`
 2. Security: `X-RapidAPI-Proxy-Secret` に `.oracle-credentials.txt` の `RAPIDAPI_PROXY_SECRET` を設定
 3. `wrangler.toml` の `RAPIDAPI_LISTING_URL` に公開URLを記入
 
-### 3. Apify Store（Pay-Per-Event 解決成功時のみ従量課金）
-1. `apify-actor/` をデプロイし、環境変数 `ORACLE_URL` と `APIFY_PROXY_SECRET` を設定
-2. Pay-Per-Event のイベント名を `oracle-resolution`（$0.03）に設定
+### 3. Apify Store（Pay-Per-Event 解決成功時のみ従量課金・Wise \$20〜出金対応）
+1. `apify-actor/`（`.actor/input_schema.json` / `dataset_schema.json` / `output_schema.json` / `pay_per_event.json` 同梱済み）を GitHub 連携または `apify push` でビルドし、環境変数 `ORACLE_URL` と `APIFY_PROXY_SECRET` を設定
+2. Pay-Per-Event のイベント名を `oracle-resolution`（\$0.03）に設定
+3. `wrangler.toml` の `APIFY_ACTOR_URL` に公開URLを記入
 
-### 4. Programmatic SEO ＆ MCP 自動流入
-1. **Google Search Console** に `https://<あなたのURL>/sitemap.xml` を登録（D1にパッチが追加されるたびに `/fixes/{eco}/{slug}` が自動公開されます）
-2. **MCPディレクトリ**（Smithery / Glama / `awesome-mcp-servers`）へ `https://<あなたのURL>/mcp` と `https://<あなたのURL>/.well-known/mcp.json` を登録
+### 4. Programmatic SEO ＆ MCP ディレクトリ自動流入
+1. **Google Search Console** に `https://<あなたのURL>/sitemap.xml` を登録
+2. **Glama / Official MCP Registry / Smithery** 用の `glama.json` / `server.json` / `smithery.yaml` と `/.well-known/mcp/server-card.json` / `/.well-known/mcp.json` / `/.well-known/mcp` を同梱・公開済み
 
-### 5. x402（自律エージェント直接USDC決済）
-`wrangler.toml` に受取アドレス `X402_PAY_TO_ADDRESS` を記入すると、`X-PAYMENT` ヘッダによる自動課金検証（Facilitator検証＋リプレイ防止）が有効になります。
+### 5. x402（v1 & v2 自律エージェント Base USDC 直接決済・No-Cure-No-Pay）
+`wrangler.toml` に受取アドレス `X402_PAY_TO_ADDRESS` を記入すると、`PAYMENT-SIGNATURE` (v2) および `X-PAYMENT` (v1) と `/.well-known/x402` が有効になり、解決成功時のみ `/settle` されます。
 
 ---
 
