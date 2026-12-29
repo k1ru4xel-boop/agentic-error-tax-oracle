@@ -1,5 +1,5 @@
 import { invalidateEdgeCachedPatch } from "./resolver";
-import { Env, QueueRow } from "./types";
+import { CtaVariant, Env, QueueRow, WatchRepoRow } from "./types";
 import {
   computeErrorFingerprint,
   extractKeywords,
@@ -7,8 +7,8 @@ import {
   sanitizeUntrustedPromptInput,
 } from "./utils";
 
-// グローバル高需要OSS ＋ 日本特化API SDKの自動監視リスト
-const WATCH_REPOS = [
+// 初期グローバル高需要OSS ＋ 日本特化API SDKの自動監視シード
+export const DEFAULT_WATCH_REPOS = [
   { repo: "vercel/next.js", ecosystem: "node", pkg: "next" },
   { repo: "cloudflare/workers-sdk", ecosystem: "cloudflare", pkg: "wrangler" },
   { repo: "stripe/stripe-node", ecosystem: "node", pkg: "stripe" },
@@ -18,6 +18,12 @@ const WATCH_REPOS = [
   { repo: "googleapis/js-genai", ecosystem: "node", pkg: "@google/genai" },
   { repo: "vitejs/vite", ecosystem: "node", pkg: "vite" },
 ];
+
+export const GEMINI_MODEL_CHAIN = [
+  "gemini-3.5-flash-lite",
+  "gemini-2.5-flash",
+  "gemini-2.5-flash-lite",
+] as const;
 
 export interface SynthesizedPatch {
   ecosystem: string;
@@ -33,11 +39,271 @@ export interface SynthesizedPatch {
   confidence: number;
 }
 
+export function parseGitHubRepoSlug(rawUrl?: string | null): string | null {
+  if (!rawUrl) return null;
+  const m = String(rawUrl).match(/github\.com[/:]([a-zA-Z0-9_.-]+\/[a-zA-Z0-9_.-]+?)(?:\.git|\/|#|$)/i);
+  if (!m) return null;
+  return m[1].replace(/\.git$/i, "");
+}
+
+export async function ensureWatchReposSeeded(env: Env): Promise<void> {
+  const nowSec = Math.floor(Date.now() / 1000);
+  try {
+    const stmts = DEFAULT_WATCH_REPOS.map((r) =>
+      env.DB.prepare(
+        `INSERT OR IGNORE INTO watch_repos (repo, ecosystem, pkg, source, active, created_at)
+         VALUES (?, ?, ?, 'seed', 1, ?)`
+      ).bind(r.repo, r.ecosystem, r.pkg, nowSec)
+    );
+    await env.DB.batch(stmts);
+  } catch {
+    // Graceful no-op if legacy schema does not include watch_repos
+  }
+}
+
+export async function discoverRepoForPackage(
+  pkg: string,
+  ecosystem: string,
+  ghHeaders: Record<string, string>,
+  fetchImpl: typeof fetch = fetch
+): Promise<{ repo: string; ecosystem: string; pkg: string } | null> {
+  const cleanPkg = pkg.trim();
+  if (!cleanPkg || cleanPkg === "unknown" || cleanPkg.length > 100) return null;
+  const eco = (ecosystem || "").toLowerCase();
+
+  try {
+    if (eco === "python") {
+      const r = await fetchImpl(`https://pypi.org/pypi/${encodeURIComponent(cleanPkg)}/json`, {
+        headers: { Accept: "application/json", "User-Agent": "ErrorTax-Oracle-Harvester/2.2" },
+      });
+      if (r.ok) {
+        const data = (await r.json()) as {
+          info?: { home_page?: string; project_urls?: Record<string, string> };
+        };
+        const urls = [
+          data.info?.project_urls?.Source,
+          data.info?.project_urls?.Repository,
+          data.info?.project_urls?.Code,
+          data.info?.project_urls?.Homepage,
+          data.info?.home_page,
+        ];
+        for (const u of urls) {
+          const slug = parseGitHubRepoSlug(u);
+          if (slug) return { repo: slug, ecosystem: eco || "python", pkg: cleanPkg };
+        }
+      }
+    } else if (eco === "node" || eco === "cloudflare" || eco === "jp-api" || eco === "typescript" || !eco) {
+      const r = await fetchImpl(`https://registry.npmjs.org/${encodeURIComponent(cleanPkg)}`, {
+        headers: { Accept: "application/json", "User-Agent": "ErrorTax-Oracle-Harvester/2.2" },
+      });
+      if (r.ok) {
+        const data = (await r.json()) as {
+          repository?: { url?: string } | string;
+          homepage?: string;
+        };
+        const repoUrl = typeof data.repository === "string" ? data.repository : data.repository?.url;
+        const slug = parseGitHubRepoSlug(repoUrl) || parseGitHubRepoSlug(data.homepage);
+        if (slug) return { repo: slug, ecosystem: eco || "node", pkg: cleanPkg };
+      }
+    }
+
+    // Fallback: GitHub Search Repositories by package name
+    const ghSearch = await fetchImpl(
+      `https://api.github.com/search/repositories?q=${encodeURIComponent(cleanPkg)}+in:name&sort=stars&order=desc&per_page=1`,
+      { headers: ghHeaders }
+    );
+    if (ghSearch.ok) {
+      const sData = (await ghSearch.json()) as { items?: Array<{ full_name?: string; stargazers_count?: number }> };
+      const top = sData.items?.[0];
+      if (top?.full_name && (top.stargazers_count || 0) >= 50) {
+        return { repo: top.full_name, ecosystem: eco || "unknown", pkg: cleanPkg };
+      }
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+export async function discoverReposFromQueue(
+  env: Env,
+  ghHeaders: Record<string, string>,
+  fetchImpl: typeof fetch = fetch
+): Promise<string[]> {
+  const discovered: string[] = [];
+  try {
+    const candidates = await env.DB.prepare(
+      `SELECT q.package_name, q.ecosystem, MAX(q.demand_count) AS demand
+       FROM unknown_error_queue q
+       WHERE q.package_name != '' AND q.package_name != 'unknown'
+         AND q.demand_count >= 1
+         AND NOT EXISTS (SELECT 1 FROM watch_repos w WHERE LOWER(w.pkg) = LOWER(q.package_name))
+       GROUP BY q.package_name, q.ecosystem
+       ORDER BY demand DESC
+       LIMIT 3`
+    ).all<{ package_name: string; ecosystem: string; demand: number }>();
+
+    const nowSec = Math.floor(Date.now() / 1000);
+    for (const c of candidates.results || []) {
+      const found = await discoverRepoForPackage(c.package_name, c.ecosystem, ghHeaders, fetchImpl);
+      if (!found) continue;
+      await env.DB.prepare(
+        `INSERT OR IGNORE INTO watch_repos (repo, ecosystem, pkg, source, active, created_at)
+         VALUES (?, ?, ?, 'auto_discovery', 1, ?)`
+      )
+        .bind(found.repo, found.ecosystem, found.pkg, nowSec)
+        .run();
+      discovered.push(found.repo);
+    }
+  } catch {
+    // Graceful no-op on legacy schema
+  }
+  return discovered;
+}
+
+export async function tuneRuntimeConfigFromTelemetry(env: Env): Promise<{
+  quotaAdjusted?: number;
+  ctaPinned?: string;
+}> {
+  const nowSec = Math.floor(Date.now() / 1000);
+  const sevenDaysAgo = nowSec - 7 * 86400;
+  const fourteenDaysAgo = nowSec - 14 * 86400;
+  const result: { quotaAdjusted?: number; ctaPinned?: string } = {};
+
+  try {
+    const [funnelRes, variantRes, cfgRes] = await Promise.all([
+      env.DB.prepare(
+        `SELECT rail, COUNT(*) AS cnt FROM billing_events
+         WHERE created_at >= ? GROUP BY rail`
+      )
+        .bind(sevenDaysAgo)
+        .all<{ rail: string; cnt: number }>(),
+      env.DB.prepare(
+        `SELECT rail, meta FROM billing_events
+         WHERE created_at >= ? AND rail IN ('blocked_402', 'checkout_start', 'stripe_paid')
+           AND meta != ''`
+      )
+        .bind(fourteenDaysAgo)
+        .all<{ rail: string; meta: string }>(),
+      env.DB.prepare("SELECT key, value, updated_at FROM runtime_config WHERE key IN ('free_daily_quota', 'cta_variant')")
+        .all<{ key: string; value: string; updated_at: number }>(),
+    ]);
+
+    const funnel = new Map<string, number>((funnelRes.results || []).map((r) => [r.rail, Number(r.cnt || 0)]));
+    const cfg = new Map((cfgRes.results || []).map((r) => [r.key, r]));
+
+    // Bounded Adaptive Free Quota: 48h cooldown, strictly bounded [3, 8]
+    const blocked = funnel.get("blocked_402") || 0;
+    const checkoutStarts = funnel.get("checkout_start") || 0;
+    const paidConversions = funnel.get("stripe_paid") || 0;
+    const freeHits = funnel.get("free") || 0;
+    const curQuotaRow = cfg.get("free_daily_quota");
+    const envQuota = Math.max(0, Number(env.FREE_DAILY_QUOTA ?? "5"));
+    const curQuota = curQuotaRow ? Number(curQuotaRow.value) : envQuota;
+    const cooldownOk = !curQuotaRow || nowSec - Number(curQuotaRow.updated_at || 0) >= 48 * 3600;
+
+    if (envQuota > 0 && cooldownOk && blocked >= 15) {
+      const convIntentRate = (checkoutStarts + paidConversions) / Math.max(1, blocked);
+      let nextQuota: number | null = null;
+      let reason = "";
+
+      if (convIntentRate >= 0.08 && checkoutStarts + paidConversions >= 3 && curQuota > 3) {
+        nextQuota = Math.max(3, curQuota - 1);
+        reason = `High intent (${(convIntentRate * 100).toFixed(1)}%): tightened free_daily_quota ${curQuota}->${nextQuota}`;
+      } else if (freeHits >= 30 && blocked >= 20 && checkoutStarts + paidConversions === 0 && curQuota < 8) {
+        nextQuota = Math.min(8, curQuota + 1);
+        reason = `Zero conversions across ${blocked} 402s: raised free_daily_quota ${curQuota}->${nextQuota} for higher activation`;
+      }
+
+      if (nextQuota !== null && nextQuota !== curQuota) {
+        await env.DB.batch([
+          env.DB.prepare(
+            `INSERT INTO runtime_config (key, value, updated_by, reason, updated_at)
+             VALUES ('free_daily_quota', ?, 'auto-tuner', ?, ?)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_by = excluded.updated_by, reason = excluded.reason, updated_at = excluded.updated_at`
+          ).bind(String(nextQuota), reason, nowSec),
+          env.DB.prepare(
+            `INSERT INTO profit_strategies (hypothesis, action_type, payload_json, expected_impact, status, created_at)
+             VALUES (?, 'config_tune', ?, ?, 'applied', ?)`
+          ).bind(
+            reason,
+            JSON.stringify({ key: "free_daily_quota", from: curQuota, to: nextQuota }),
+            "Optimize free-to-paid conversion boundary",
+            nowSec
+          ),
+        ]);
+        result.quotaAdjusted = nextQuota;
+      }
+    }
+
+    // Multi-arm A/B CTA Winner Promotion
+    const stats: Record<CtaVariant, { exposures: number; starts: number; paid: number }> = {
+      roi_first: { exposures: 0, starts: 0, paid: 0 },
+      credits_first: { exposures: 0, starts: 0, paid: 0 },
+      pay_as_you_go: { exposures: 0, starts: 0, paid: 0 },
+    };
+    let totalConversions = 0;
+    for (const row of variantRes.results || []) {
+      try {
+        const m = JSON.parse(row.meta) as { variant?: string };
+        const v = m.variant as CtaVariant | undefined;
+        if (!v || !stats[v]) continue;
+        if (row.rail === "blocked_402") stats[v].exposures++;
+        else if (row.rail === "checkout_start") {
+          stats[v].starts++;
+          totalConversions++;
+        } else if (row.rail === "stripe_paid") {
+          stats[v].paid++;
+          totalConversions += 3;
+        }
+      } catch {}
+    }
+
+    if (totalConversions >= 10) {
+      const scored = (Object.entries(stats) as Array<[CtaVariant, { exposures: number; starts: number; paid: number }]>)
+        .map(([variant, s]) => ({
+          variant,
+          score: (s.paid * 10 + s.starts) / Math.max(5, s.exposures),
+          conversions: s.paid + s.starts,
+        }))
+        .sort((a, b) => b.score - a.score);
+
+      const best = scored[0];
+      const runnerUp = scored[1];
+      const curCta = cfg.get("cta_variant")?.value;
+      if (best && runnerUp && best.score > runnerUp.score * 1.2 && curCta !== best.variant) {
+        const reason = `Variant ${best.variant} outperformed ${runnerUp.variant} (${best.score.toFixed(3)} vs ${runnerUp.score.toFixed(3)})`;
+        await env.DB.batch([
+          env.DB.prepare(
+            `INSERT INTO runtime_config (key, value, updated_by, reason, updated_at)
+             VALUES ('cta_variant', ?, 'auto-tuner', ?, ?)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_by = excluded.updated_by, reason = excluded.reason, updated_at = excluded.updated_at`
+          ).bind(best.variant, reason, nowSec),
+          env.DB.prepare(
+            `INSERT INTO profit_strategies (hypothesis, action_type, payload_json, expected_impact, status, created_at)
+             VALUES (?, 'config_tune', ?, ?, 'applied', ?)`
+          ).bind(
+            reason,
+            JSON.stringify({ key: "cta_variant", value: best.variant, leaderboard: scored }),
+            "Lift 402/checkout conversion rate",
+            nowSec
+          ),
+        ]);
+        result.ctaPinned = best.variant;
+      }
+    }
+  } catch {
+    // Graceful no-op on legacy schema
+  }
+  return result;
+}
+
 export async function runEvolutionarySelection(env: Env): Promise<{
   promoted: number;
   candidates: number;
   demoted: number;
   prunedQuota: number;
+  reposCulled: number;
 }> {
   const nowSec = Math.floor(Date.now() / 1000);
 
@@ -98,11 +364,38 @@ export async function runEvolutionarySelection(env: Env): Promise<{
     .bind(nowSec - 30 * 86400)
     .run();
 
+  // 5. 監視リポジトリの淘汰（高失敗率または14日超で0パッチ＆0ヒットの非シード個体）とヒット歩留まり同期
+  let reposCulled = 0;
+  try {
+    await env.DB.prepare(
+      `UPDATE watch_repos
+       SET hit_yield = COALESCE((
+         SELECT SUM(hit_count) FROM error_patches
+         WHERE LOWER(error_patches.package_name) = LOWER(watch_repos.pkg) AND verified = 1
+       ), 0)`
+    ).run();
+
+    const cullRes = await env.DB.prepare(
+      `UPDATE watch_repos
+       SET active = 0
+       WHERE active = 1 AND (
+         (source != 'seed' AND (fail_streak >= 5 OR (patches_inserted = 0 AND hit_yield = 0 AND created_at < ?)))
+         OR (source = 'seed' AND fail_streak >= 10)
+       )`
+    )
+      .bind(nowSec - 14 * 86400)
+      .run();
+    reposCulled = Number(cullRes.meta?.changes || 0);
+  } catch {
+    // Graceful no-op on legacy schema
+  }
+
   return {
     candidates: Number(candRes.meta?.changes || 0),
     promoted: Number(promRes.meta?.changes || 0),
     demoted,
     prunedQuota: Number(pruneQuotaRes.meta?.changes || 0),
+    reposCulled,
   };
 }
 
@@ -110,6 +403,8 @@ export async function runAutonomousHarvest(env: Env) {
   const nowSec = Math.floor(Date.now() / 1000);
   let inserted = 0;
   let resolvedQueue = 0;
+
+  await ensureWatchReposSeeded(env);
 
   // -------------------------------------------------------------------------
   // Part A: 自己増殖ループ（スターベーション防止：試行回数・バックオフ付き）
@@ -160,78 +455,123 @@ export async function runAutonomousHarvest(env: Env) {
   }
 
   // -------------------------------------------------------------------------
-  // Part B: 定期OSS監視（Issue本文だけでなくコメント/修正根拠も取得）
+  // Part B: 動的OSSターゲット発見 ＋ 高歩留まり優先＆ローテーション監視
   // -------------------------------------------------------------------------
-  const slot = Math.floor(nowSec / 21600) % WATCH_REPOS.length;
-  const targets = [WATCH_REPOS[slot], WATCH_REPOS[(slot + 1) % WATCH_REPOS.length]];
-
   const ghHeaders: Record<string, string> = {
     Accept: "application/vnd.github+json",
-    "User-Agent": "ErrorTax-Oracle-Harvester/2.0",
+    "User-Agent": "ErrorTax-Oracle-Harvester/2.2",
   };
   if (env.GITHUB_TOKEN) {
     ghHeaders["Authorization"] = `Bearer ${env.GITHUB_TOKEN}`;
   }
 
+  const discoveredRepos = await discoverReposFromQueue(env, ghHeaders);
+
+  let targets: Array<{ repo: string; ecosystem: string; pkg: string }> = [];
+  try {
+    const [topYieldRes, stalestRes] = await Promise.all([
+      env.DB.prepare(
+        "SELECT repo, ecosystem, pkg FROM watch_repos WHERE active = 1 ORDER BY hit_yield DESC, patches_inserted DESC LIMIT 1"
+      ).all<Pick<WatchRepoRow, "repo" | "ecosystem" | "pkg">>(),
+      env.DB.prepare(
+        "SELECT repo, ecosystem, pkg FROM watch_repos WHERE active = 1 ORDER BY last_harvest_at ASC, created_at ASC LIMIT 3"
+      ).all<Pick<WatchRepoRow, "repo" | "ecosystem" | "pkg">>(),
+    ]);
+    const seen = new Set<string>();
+    for (const r of [...(topYieldRes.results || []), ...(stalestRes.results || [])]) {
+      if (!seen.has(r.repo) && targets.length < 3) {
+        seen.add(r.repo);
+        targets.push(r);
+      }
+    }
+  } catch {
+    targets = [];
+  }
+
+  if (targets.length === 0) {
+    const slot = Math.floor(nowSec / 21600) % DEFAULT_WATCH_REPOS.length;
+    targets = [DEFAULT_WATCH_REPOS[slot], DEFAULT_WATCH_REPOS[(slot + 1) % DEFAULT_WATCH_REPOS.length]];
+  }
+
   for (const target of targets) {
+    let repoAdded = 0;
+    let fetchOk = false;
     try {
       const url = `https://api.github.com/repos/${target.repo}/issues?state=closed&sort=updated&direction=desc&per_page=5`;
       const res = await fetch(url, { headers: ghHeaders });
-      if (!res.ok) continue;
+      if (res.ok) {
+        fetchOk = true;
+        const issues = (await res.json()) as Array<{
+          pull_request?: unknown;
+          title?: string;
+          body?: string;
+          html_url?: string;
+          comments_url?: string;
+          comments?: number;
+        }>;
 
-      const issues = (await res.json()) as Array<{
-        pull_request?: unknown;
-        title?: string;
-        body?: string;
-        html_url?: string;
-        comments_url?: string;
-        comments?: number;
-      }>;
+        for (const issue of issues) {
+          if (issue.pull_request) continue;
+          const title = String(issue.title || "");
+          const body = String(issue.body || "").slice(0, 1200);
+          if (!/(error|fail|cannot|breaking|crash|exception|400|401|422|429|500|mismatch|deprecated)/i.test(title)) {
+            continue;
+          }
 
-      for (const issue of issues) {
-        if (issue.pull_request) continue;
-        const title = String(issue.title || "");
-        const body = String(issue.body || "").slice(0, 1200);
-        if (!/(error|fail|cannot|breaking|crash|exception|400|401|422|429|500|mismatch|deprecated)/i.test(title)) {
-          continue;
-        }
+          let commentSnippet = "";
+          if (issue.comments && issue.comments > 0 && issue.comments_url) {
+            try {
+              const cRes = await fetch(`${issue.comments_url}?per_page=5`, { headers: ghHeaders });
+              if (cRes.ok) {
+                const comments = (await cRes.json()) as Array<{ body?: string; user?: { login?: string } }>;
+                commentSnippet = comments
+                  .slice(-3)
+                  .map((c) => `[${c.user?.login || "user"}]: ${String(c.body || "").slice(0, 500)}`)
+                  .join("\n");
+              }
+            } catch {}
+          }
 
-        // Issueのコメント欄から実際の解決策を補完取得
-        let commentSnippet = "";
-        if (issue.comments && issue.comments > 0 && issue.comments_url) {
-          try {
-            const cRes = await fetch(`${issue.comments_url}?per_page=5`, { headers: ghHeaders });
-            if (cRes.ok) {
-              const comments = (await cRes.json()) as Array<{ body?: string; user?: { login?: string } }>;
-              commentSnippet = comments
-                .slice(-3)
-                .map((c) => `[${c.user?.login || "user"}]: ${String(c.body || "").slice(0, 500)}`)
-                .join("\n");
+          if (env.GEMINI_API_KEY) {
+            const synth = await synthesizePatchWithGemini(env.GEMINI_API_KEY, {
+              ecosystem: target.ecosystem,
+              package_name: target.pkg,
+              error_sample: sanitizeUntrustedPromptInput(`${title}\n${body}\n--- COMMENTS ---\n${commentSnippet}`, 2400),
+              context: `Closed GitHub issue from ${target.repo}. Extract a deterministic workaround/patch ONLY if confirmed in the issue or resolution comments.`,
+              source_url: issue.html_url || "",
+            });
+            if (synth && synth.confidence >= 0.8 && synth.patch_code.trim().length >= 15) {
+              const added = await upsertPatch(env, synth);
+              if (added) {
+                inserted++;
+                repoAdded++;
+              }
             }
-          } catch {}
-        }
-
-        if (env.GEMINI_API_KEY) {
-          const synth = await synthesizePatchWithGemini(env.GEMINI_API_KEY, {
-            ecosystem: target.ecosystem,
-            package_name: target.pkg,
-            error_sample: sanitizeUntrustedPromptInput(`${title}\n${body}\n--- COMMENTS ---\n${commentSnippet}`, 2400),
-            context: `Closed GitHub issue from ${target.repo}. Extract a deterministic workaround/patch ONLY if confirmed in the issue or resolution comments.`,
-            source_url: issue.html_url || "",
-          });
-          if (synth && synth.confidence >= 0.8 && synth.patch_code.trim().length >= 15) {
-            const added = await upsertPatch(env, synth);
-            if (added) inserted++;
           }
         }
       }
     } catch {
-      // 個別リポジトリ取得失敗は無視して継続
+      fetchOk = false;
+    }
+
+    try {
+      await env.DB.prepare(
+        `UPDATE watch_repos
+         SET last_harvest_at = ?,
+             patches_inserted = patches_inserted + ?,
+             fail_streak = CASE WHEN ? = 1 THEN 0 ELSE fail_streak + 1 END
+         WHERE repo = ?`
+      )
+        .bind(nowSec, repoAdded, fetchOk ? 1 : 0, target.repo)
+        .run();
+    } catch {
+      // Ignore if watch_repos absent
     }
   }
 
-  // Part C: 自動昇格・淘汰・掃除
+  // Part C: 自動昇格・淘汰・掃除・境界付きセルフチューニング
   const evo = await runEvolutionarySelection(env);
+  const tuning = await tuneRuntimeConfigFromTelemetry(env);
 
   await env.DB.prepare(
     "INSERT INTO harvest_logs (source, inserted_count, resolved_queue_count, note, created_at) VALUES (?, ?, ?, ?, ?)"
@@ -240,12 +580,19 @@ export async function runAutonomousHarvest(env: Env) {
       "worker-cron",
       inserted,
       resolvedQueue,
-      `repos=${targets.map((t) => t.repo).join(",")}, cand=+${evo.candidates}, prom=+${evo.promoted}, demoted=-${evo.demoted}`,
+      `repos=${targets.map((t) => t.repo).join(",")}, discovered=${discoveredRepos.length}, cand=+${evo.candidates}, prom=+${evo.promoted}, demoted=-${evo.demoted}, reposCulled=${evo.reposCulled}`,
       nowSec
     )
     .run();
 
-  return { inserted, resolvedQueue, repos: targets.map((t) => t.repo), evolution: evo };
+  return {
+    inserted,
+    resolvedQueue,
+    discoveredRepos,
+    repos: targets.map((t) => t.repo),
+    evolution: evo,
+    tuning,
+  };
 }
 
 export async function upsertPatch(
@@ -300,6 +647,73 @@ export async function upsertPatch(
   return changed;
 }
 
+export async function generateWithGeminiResilient(
+  apiKey: string,
+  prompt: string,
+  opts?: {
+    models?: readonly string[];
+    retriesPerModel?: number;
+    retryDelayMs?: number;
+    temperature?: number;
+    jsonMode?: boolean;
+    fetchImpl?: typeof fetch;
+  }
+): Promise<{ ok: boolean; text: string | null; modelUsed: string | null; errorNote: string }> {
+  const models = opts?.models?.length ? opts.models : GEMINI_MODEL_CHAIN;
+  const retriesPerModel = Math.max(1, opts?.retriesPerModel ?? 2);
+  const retryDelayMs = opts?.retryDelayMs ?? 350;
+  const fetchImpl = opts?.fetchImpl ?? fetch;
+  const errors: string[] = [];
+
+  for (const model of models) {
+    for (let attempt = 0; attempt < retriesPerModel; attempt++) {
+      try {
+        const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`;
+        const res = await fetchImpl(endpoint, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            contents: [{ parts: [{ text: prompt }] }],
+            generationConfig: {
+              ...(opts?.jsonMode !== false ? { responseMimeType: "application/json" } : {}),
+              temperature: opts?.temperature ?? 0.1,
+            },
+          }),
+        });
+
+        if (res.ok) {
+          const data = (await res.json()) as {
+            candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
+          };
+          const text = data.candidates?.[0]?.content?.parts?.[0]?.text || null;
+          if (text) {
+            return {
+              ok: true,
+              text,
+              modelUsed: model,
+              errorNote: errors.length ? `${errors.join(" -> ")} -> ${model}:200` : `${model}:200`,
+            };
+          }
+          errors.push(`${model}:empty`);
+          break;
+        }
+
+        errors.push(`${model}:${res.status}`);
+        const retryable = res.status === 429 || res.status >= 500;
+        if (!retryable) break;
+      } catch (e) {
+        errors.push(`${model}:err(${e instanceof Error ? e.message.slice(0, 30) : "net"})`);
+      }
+
+      if (attempt + 1 < retriesPerModel && retryDelayMs > 0) {
+        await new Promise((r) => setTimeout(r, retryDelayMs * Math.pow(2, attempt)));
+      }
+    }
+  }
+
+  return { ok: false, text: null, modelUsed: null, errorNote: errors.join(" -> ") || "no_models_tried" };
+}
+
 async function synthesizePatchWithGemini(
   apiKey: string,
   input: {
@@ -324,22 +738,14 @@ async function synthesizePatchWithGemini(
   ].join("\n");
 
   try {
-    const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent?key=${encodeURIComponent(apiKey)}`;
-    const res = await fetch(endpoint, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        contents: [{ parts: [{ text: prompt }] }],
-        generationConfig: { responseMimeType: "application/json", temperature: 0.1 },
-      }),
+    const gen = await generateWithGeminiResilient(apiKey, prompt, {
+      retriesPerModel: 2,
+      retryDelayMs: 300,
+      temperature: 0.1,
+      jsonMode: true,
     });
-    if (!res.ok) return null;
-    const data = (await res.json()) as {
-      candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
-    };
-    const text = data.candidates?.[0]?.content?.parts?.[0]?.text;
-    if (!text) return null;
-    const cleaned = text.trim().replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/i, "");
+    if (!gen.ok || !gen.text) return null;
+    const cleaned = gen.text.trim().replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/i, "");
     const p = JSON.parse(cleaned) as Partial<SynthesizedPatch>;
     if (!p.error_pattern || !p.root_cause || !p.patch_code) return null;
     return {

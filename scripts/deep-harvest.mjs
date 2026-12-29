@@ -35,30 +35,42 @@ async function geminiExtract(prompt) {
     console.warn("[gemini] GEMINI_API_KEY is not set; skipping AI synthesis.");
     return null;
   }
-  const model = process.env.GEMINI_MODEL || "gemini-3.5-flash-lite";
-  const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(GEMINI_API_KEY)}`;
-  const res = await fetch(endpoint, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      contents: [{ parts: [{ text: prompt }] }],
-      generationConfig: { responseMimeType: "application/json", temperature: 0.1 },
-    }),
-  });
-  if (!res.ok) {
-    const errText = await res.text().catch(() => "");
-    console.warn(`[gemini] HTTP ${res.status}: ${errText.slice(0, 240)}`);
-    return null;
+  const primary = process.env.GEMINI_MODEL || "gemini-3.5-flash-lite";
+  const models = Array.from(new Set([primary, "gemini-3.5-flash-lite", "gemini-2.5-flash", "gemini-2.5-flash-lite"]));
+
+  for (const model of models) {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(GEMINI_API_KEY)}`;
+        const res = await fetch(endpoint, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            contents: [{ parts: [{ text: prompt }] }],
+            generationConfig: { responseMimeType: "application/json", temperature: 0.1 },
+          }),
+        });
+        if (res.ok) {
+          const data = await res.json();
+          const txt = data?.candidates?.[0]?.content?.parts?.[0]?.text;
+          if (!txt) break;
+          try {
+            const cleaned = txt.trim().replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/i, "");
+            return JSON.parse(cleaned);
+          } catch {
+            break;
+          }
+        }
+        const errText = await res.text().catch(() => "");
+        console.warn(`[gemini] ${model} HTTP ${res.status} (try ${attempt + 1}): ${errText.slice(0, 180)}`);
+        if (res.status !== 429 && res.status < 500) break;
+      } catch (e) {
+        console.warn(`[gemini] ${model} error: ${e.message}`);
+      }
+      await new Promise((r) => setTimeout(r, 700 * Math.pow(2, attempt)));
+    }
   }
-  const data = await res.json();
-  const txt = data?.candidates?.[0]?.content?.parts?.[0]?.text;
-  if (!txt) return null;
-  try {
-    const cleaned = txt.trim().replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/i, "");
-    return JSON.parse(cleaned);
-  } catch {
-    return null;
-  }
+  return null;
 }
 
 async function main() {
@@ -69,6 +81,25 @@ async function main() {
 
   const patchesToIngest = [];
   const failedFingerprints = [];
+
+  // 0. Fetch dynamic watch_repos (discovered from unknown_error_queue)
+  let activeRepos = [...REPOS];
+  try {
+    const wRes = await fetch(`${ORACLE_URL}/v1/internal/watch-repos`, {
+      headers: { "X-Ingest-Secret": INGEST_SECRET },
+    });
+    if (wRes.ok) {
+      const { watch_repos = [] } = await wRes.json();
+      const map = new Map(activeRepos.map((r) => [r.repo, r]));
+      for (const w of watch_repos) {
+        if (w.active === 1 && w.repo && !map.has(w.repo)) {
+          map.set(w.repo, { repo: w.repo, ecosystem: w.ecosystem || "node", pkg: w.pkg || w.repo.split("/")[1] });
+        }
+      }
+      activeRepos = Array.from(map.values()).slice(0, 16);
+      console.log(`Loaded ${activeRepos.length} watch repos dynamically.`);
+    }
+  } catch {}
 
   // 1. Solve high-demand unknown errors queued by real AI agents
   const qRes = await fetch(`${ORACLE_URL}/v1/internal/queue`, {
@@ -107,11 +138,11 @@ async function main() {
   // 2. Harvest latest releases & recently closed error issues (with comments)
   const ghHeaders = {
     Accept: "application/vnd.github+json",
-    "User-Agent": "ErrorTax-DeepHarvester/2.1",
+    "User-Agent": "ErrorTax-DeepHarvester/2.2",
     ...(GITHUB_TOKEN ? { Authorization: `Bearer ${GITHUB_TOKEN}` } : {}),
   };
 
-  for (const target of REPOS) {
+  for (const target of activeRepos) {
     try {
       const r = await fetch(`https://api.github.com/repos/${target.repo}/releases/latest`, { headers: ghHeaders });
       if (r.ok) {

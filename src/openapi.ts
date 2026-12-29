@@ -8,9 +8,9 @@ export function renderOpenApiSpec(env: Env): Response {
     openapi: "3.1.0",
     info: {
       title: "Agentic Error-Tax Oracle API",
-      version: "2.1.0",
+      version: "2.2.0",
       description:
-        "Deterministic, verified fix patches + executable Japanese business/API M2M tools (Invoice check digit, PayPay OPA HMAC, LINE signature, Stripe JPY zero-decimal, jGrants query builder, Era/Zengin normalizer). No-Cure-No-Pay billing across Stripe (Pro & Credit Packs), x402 v1/v2 (Base USDC), Apify Store, and RapidAPI.",
+        "Deterministic, verified fix patches + executable Japanese business & webhook verification M2M tools (Invoice T+13, NTA 13-digit Corporate Number, Webhook HMAC Verify for Stripe/GitHub/Shopify, PayPay OPA HMAC, LINE signature, Stripe JPY zero-decimal, jGrants query builder, Era/Zengin normalizer). No-Cure-No-Pay billing across Stripe (Pro & Credit Packs), x402 v1/v2 (Base USDC), Apify Store, and RapidAPI.",
     },
     servers: [{ url: baseUrl }],
     paths: {

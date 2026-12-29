@@ -120,15 +120,58 @@ CREATE TABLE IF NOT EXISTS resolution_feedback (
 -- 7. 収益・利用テレメトリ（課金レール・ユニークCaller・パッチ別追跡）
 CREATE TABLE IF NOT EXISTS billing_events (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
-  rail TEXT NOT NULL,                -- 'rapidapi' | 'apify' | 'stripe_key' | 'x402' | 'free' | 'blocked_402'
+  rail TEXT NOT NULL,                -- 'rapidapi' | 'apify' | 'stripe_key' | 'x402' | 'free' | 'blocked_402' | 'checkout_start' | 'stripe_paid'
   endpoint TEXT NOT NULL,
   caller_hash TEXT DEFAULT '',
   fingerprint TEXT DEFAULT '',
   matched INTEGER NOT NULL DEFAULT 0,
   tokens_saved INTEGER NOT NULL DEFAULT 0,
   latency_ms INTEGER DEFAULT 0,
+  meta TEXT DEFAULT '',
   created_at INTEGER NOT NULL
 );
+
+CREATE INDEX IF NOT EXISTS idx_billing_events_rail_created ON billing_events(rail, created_at DESC);
+
+-- 8. 動的ターゲットリポジトリ watchlist（需要発見・ヒット率追跡・自動淘汰）
+CREATE TABLE IF NOT EXISTS watch_repos (
+  repo TEXT PRIMARY KEY,
+  ecosystem TEXT NOT NULL,
+  pkg TEXT NOT NULL,
+  source TEXT NOT NULL DEFAULT 'seed', -- 'seed' | 'auto_discovery' | 'ai_strategist'
+  patches_inserted INTEGER NOT NULL DEFAULT 0,
+  hit_yield INTEGER NOT NULL DEFAULT 0,
+  fail_streak INTEGER NOT NULL DEFAULT 0,
+  active INTEGER NOT NULL DEFAULT 1,
+  last_harvest_at INTEGER NOT NULL DEFAULT 0,
+  created_at INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_watch_repos_active ON watch_repos(active, last_harvest_at ASC);
+
+-- 9. 自律収益チューニング設定（A/BテストCTA、Adaptive無料枠などの安全境界付きパラメータ）
+CREATE TABLE IF NOT EXISTS runtime_config (
+  key TEXT PRIMARY KEY,
+  value TEXT NOT NULL,
+  updated_by TEXT NOT NULL DEFAULT 'system',
+  reason TEXT DEFAULT '',
+  updated_at INTEGER NOT NULL
+);
+
+-- 10. AI Profit Strategist 仮説・実行ログ
+CREATE TABLE IF NOT EXISTS profit_strategies (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  hypothesis TEXT NOT NULL,
+  action_type TEXT NOT NULL,           -- 'config_tune' | 'watchlist_update' | 'seed_patch' | 'pr_proposal' | 'issue_proposal'
+  payload_json TEXT DEFAULT '',
+  expected_impact TEXT DEFAULT '',
+  status TEXT NOT NULL DEFAULT 'proposed', -- 'applied' | 'proposed' | 'pr_opened' | 'issue_opened' | 'rejected'
+  pr_or_issue_url TEXT DEFAULT '',
+  metrics_snapshot TEXT DEFAULT '',
+  created_at INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_profit_strategies_created ON profit_strategies(created_at DESC);
 
 -- 8. ハーベスター稼働・淘汰ログ
 CREATE TABLE IF NOT EXISTS harvest_logs (

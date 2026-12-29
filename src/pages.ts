@@ -1,20 +1,25 @@
+import { readRuntimeConfig } from "./resolver";
 import { PROMOTED_TOOL_CATALOG } from "./tools";
-import { Env, ErrorPatchRow, QueueRow } from "./types";
+import { Env, ErrorPatchRow, ProfitStrategyRow, QueueRow, WatchRepoRow } from "./types";
 import { escapeHtml, formatJst, generateSecureKey } from "./utils";
 
-function getStripeCheckoutUrls(env: Env, baseUrl: string) {
+function getStripeCheckoutUrls(env: Env, baseUrl: string, source = "landing", variant = "roi_first") {
   const hasSecret = Boolean(env.STRIPE_SECRET_KEY);
-  const proUrl = env.STRIPE_PAYMENT_LINK || (hasSecret ? `${baseUrl}/v1/checkout/start?plan=pro&currency=usd` : "");
-  const proJpyUrl = env.STRIPE_PAYMENT_LINK || (hasSecret ? `${baseUrl}/v1/checkout/start?plan=pro&currency=jpy` : "");
+  const qs = `&source=${encodeURIComponent(source)}&variant=${encodeURIComponent(variant)}`;
+  const proUrl = env.STRIPE_PAYMENT_LINK || (hasSecret ? `${baseUrl}/v1/checkout/start?plan=pro&currency=usd${qs}` : "");
+  const proJpyUrl =
+    env.STRIPE_PAYMENT_LINK || (hasSecret ? `${baseUrl}/v1/checkout/start?plan=pro&currency=jpy${qs}` : "");
   const creditsUrl =
-    env.STRIPE_CREDITS_PAYMENT_LINK || (hasSecret ? `${baseUrl}/v1/checkout/start?plan=credits&currency=usd` : "");
+    env.STRIPE_CREDITS_PAYMENT_LINK ||
+    (hasSecret ? `${baseUrl}/v1/checkout/start?plan=credits&currency=usd${qs}` : "");
   const creditsJpyUrl =
-    env.STRIPE_CREDITS_PAYMENT_LINK || (hasSecret ? `${baseUrl}/v1/checkout/start?plan=credits&currency=jpy` : "");
+    env.STRIPE_CREDITS_PAYMENT_LINK ||
+    (hasSecret ? `${baseUrl}/v1/checkout/start?plan=credits&currency=jpy${qs}` : "");
   return { hasSecret, proUrl, proJpyUrl, creditsUrl, creditsJpyUrl };
 }
 
 export async function renderLandingPage(env: Env): Promise<Response> {
-  const [patchCnt, hitStats, ecoStats, topFixes] = await Promise.all([
+  const [patchCnt, hitStats, ecoStats, topFixes, runtimeCfg] = await Promise.all([
     env.DB.prepare("SELECT COUNT(*) as cnt FROM error_patches WHERE verified = 1").first<{ cnt: number }>(),
     env.DB.prepare(
       "SELECT COUNT(*) as total_calls, COALESCE(SUM(tokens_saved), 0) as total_tokens FROM billing_events"
@@ -25,10 +30,16 @@ export async function renderLandingPage(env: Env): Promise<Response> {
     env.DB.prepare(
       "SELECT ecosystem, slug, fingerprint, package_name, error_code, fix_summary FROM error_patches WHERE verified = 1 ORDER BY hit_count DESC, id ASC LIMIT 12"
     ).all<Pick<ErrorPatchRow, "ecosystem" | "slug" | "fingerprint" | "package_name" | "error_code" | "fix_summary">>(),
+    readRuntimeConfig(env),
   ]);
 
   const baseUrl = (env.PUBLIC_BASE_URL || "").replace(/\/$/, "");
-  const stripe = getStripeCheckoutUrls(env, baseUrl);
+  const activeVariant =
+    runtimeCfg.ctaVariantSetting && runtimeCfg.ctaVariantSetting !== "auto"
+      ? runtimeCfg.ctaVariantSetting
+      : "roi_first";
+  const stripe = getStripeCheckoutUrls(env, baseUrl, "landing", activeVariant);
+  const freeDailyDisplay = String(runtimeCfg.freeDailyQuota);
   const proUsd = env.STRIPE_PRO_PRICE_USD || "19";
   const proJpy = Number(env.STRIPE_PRO_PRICE_JPY || "2980").toLocaleString();
   const crUsd = env.STRIPE_CREDITS_PRICE_USD || "9";
@@ -115,7 +126,7 @@ export async function renderLandingPage(env: Env): Promise<Response> {
   </div>
 
   <div class="card">
-    <h2 style="margin-top:0;font-size:18px;color:#fff;">Live Sandbox Test (${escapeHtml(env.FREE_DAILY_QUOTA || "5")} free hits/day · misses free)</h2>
+    <h2 style="margin-top:0;font-size:18px;color:#fff;">Live Sandbox Test (${escapeHtml(freeDailyDisplay)} free hits/day · misses free)</h2>
     <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;">
       <div><label class="muted">Ecosystem</label><input id="eco" value="node"></div>
       <div><label class="muted">Package</label><input id="pkg" value="next"></div>
@@ -138,9 +149,9 @@ export async function renderLandingPage(env: Env): Promise<Response> {
   }
 }</pre>
     <div style="display:flex;gap:10px;flex-wrap:wrap;">
+      ${stripe.creditsUrl ? `<a class="btn" style="background:#0284c7;" href="${escapeHtml(stripe.creditsUrl)}">${escapeHtml(crCalls)} Credits Pack ($${escapeHtml(crUsd)} / ¥${escapeHtml(crJpy)})</a>` : ""}
       ${stripe.proUrl ? `<a class="btn" style="background:#635bff;" href="${escapeHtml(stripe.proUrl)}">Pro 50,000/mo ($${escapeHtml(proUsd)}/mo)</a>` : ""}
       ${stripe.hasSecret && !env.STRIPE_PAYMENT_LINK ? `<a class="btn" style="background:#4f46e5;" href="${escapeHtml(stripe.proJpyUrl)}">Pro 月額プラン (¥${escapeHtml(proJpy)}/月)</a>` : ""}
-      ${stripe.creditsUrl ? `<a class="btn" style="background:#0284c7;" href="${escapeHtml(stripe.creditsUrl)}">${escapeHtml(crCalls)} Credits Pack ($${escapeHtml(crUsd)} / ¥${escapeHtml(crJpy)})</a>` : ""}
       ${env.APIFY_ACTOR_URL ? `<a class="btn" style="background:#0f766e;" href="${escapeHtml(env.APIFY_ACTOR_URL)}" target="_blank">Run on Apify Store</a>` : ""}
       ${env.RAPIDAPI_LISTING_URL ? `<a class="btn" href="${escapeHtml(env.RAPIDAPI_LISTING_URL)}" target="_blank">Subscribe on RapidAPI</a>` : ""}
     </div>
@@ -170,7 +181,7 @@ export async function renderLandingPage(env: Env): Promise<Response> {
 
   <div class="card" style="padding:16px 22px;">
     <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;font-size:13px;">
-      <span class="muted">Plans: Pro ¥${escapeHtml(proJpy)}/月 ($${escapeHtml(proUsd)}/mo, 50,000 calls) · Credits Pack ¥${escapeHtml(crJpy)} ($${escapeHtml(crUsd)}, ${escapeHtml(crCalls)} calls) · Free ${escapeHtml(env.FREE_DAILY_QUOTA || "5")} hits/day</span>
+      <span class="muted">Plans: Pro ¥${escapeHtml(proJpy)}/月 ($${escapeHtml(proUsd)}/mo, 50,000 calls) · Credits Pack ¥${escapeHtml(crJpy)} ($${escapeHtml(crUsd)}, ${escapeHtml(crCalls)} calls) · Free ${escapeHtml(freeDailyDisplay)} hits/day</span>
       <span><a href="/tokushoho">特定商取引法に基づく表示</a> · <a href="/terms">Terms &amp; Privacy</a></span>
     </div>
   </div>
@@ -240,9 +251,22 @@ export async function renderFixDetailPage(
   }
 
   const baseUrl = (env.PUBLIC_BASE_URL || "").replace(/\/$/, "");
-  const stripe = getStripeCheckoutUrls(env, baseUrl);
+  const stripe = getStripeCheckoutUrls(env, baseUrl, "fix_page", "roi_first");
   const canonical = `${baseUrl}/fixes/${encodeURIComponent(patch.ecosystem)}/${encodeURIComponent(patch.slug || patch.fingerprint)}`;
   const title = `Fix ${patch.package_name} ${patch.error_code || patch.error_pattern.slice(0, 48)} — ErrorTax Oracle`;
+  const jsonLd = JSON.stringify({
+    "@context": "https://schema.org",
+    "@type": "TechArticle",
+    headline: title,
+    description: patch.fix_summary,
+    proficiencyLevel: "Expert",
+    url: canonical,
+    about: {
+      "@type": "SoftwareApplication",
+      name: patch.package_name,
+      softwareVersion: patch.version_range,
+    },
+  }).replace(/</g, "\\u003c");
 
   const html = `<!doctype html>
 <html lang="en">
@@ -252,6 +276,7 @@ export async function renderFixDetailPage(
 <title>${escapeHtml(title)}</title>
 <meta name="description" content="${escapeHtml(patch.fix_summary)}">
 <link rel="canonical" href="${escapeHtml(canonical)}">
+<script type="application/ld+json">${jsonLd}</script>
 <style>
   body { font-family: ui-sans-serif, system-ui, sans-serif; background: #020617; color: #e2e8f0; margin: 0; line-height: 1.6; }
   .wrap { max-width: 860px; margin: 0 auto; padding: 32px 20px 60px; }
@@ -286,8 +311,8 @@ export async function renderFixDetailPage(
   -H "Content-Type: application/json" \\
   -d '{"ecosystem":"${escapeHtml(patch.ecosystem)}","package_name":"${escapeHtml(patch.package_name)}","error_message":"${escapeHtml(patch.error_pattern.slice(0, 120))}"}'</pre>
     <div>
+      ${stripe.creditsUrl ? `<a class="btn" style="background:#0284c7;" href="${escapeHtml(stripe.creditsUrl)}">Buy 500 Credits Pack ($9)</a>` : ""}
       ${stripe.proUrl ? `<a class="btn" style="background:#635bff;" href="${escapeHtml(stripe.proUrl)}">Get Pro API Key</a>` : ""}
-      ${stripe.creditsUrl ? `<a class="btn" style="background:#0284c7;" href="${escapeHtml(stripe.creditsUrl)}">Buy Credit Pack</a>` : ""}
       ${env.APIFY_ACTOR_URL ? `<a class="btn" style="background:#0f766e;" href="${escapeHtml(env.APIFY_ACTOR_URL)}">Run on Apify</a>` : ""}
       ${env.RAPIDAPI_LISTING_URL ? `<a class="btn" style="background:#0f766e;" href="${escapeHtml(env.RAPIDAPI_LISTING_URL)}">Subscribe on RapidAPI</a>` : ""}
       <a class="btn" style="background:#334155;" href="/#connect">Connect via MCP</a>
@@ -536,7 +561,19 @@ export async function renderCheckoutSuccessPage(env: Env, sessionId: string): Pr
 }
 
 export async function renderAdminDashboard(env: Env, issuedKey = ""): Promise<Response> {
-  const [patchCnt, lifecycleRows, railRows, queueRows, logRows, keyRows, x402Rows] = await Promise.all([
+  const [
+    patchCnt,
+    lifecycleRows,
+    railRows,
+    queueRows,
+    logRows,
+    keyRows,
+    x402Rows,
+    runtimeCfg,
+    watchRows,
+    strategyRows,
+    variantMetaRows,
+  ] = await Promise.all([
     env.DB.prepare("SELECT COUNT(*) as cnt FROM error_patches").first<{ cnt: number }>(),
     env.DB.prepare(
       "SELECT lifecycle, verified, COUNT(*) as cnt, COALESCE(SUM(hit_count), 0) as hits FROM error_patches GROUP BY lifecycle, verified"
@@ -568,6 +605,22 @@ export async function renderAdminDashboard(env: Env, issuedKey = ""): Promise<Re
     env.DB.prepare(
       "SELECT payer, amount_atomic, network, tx_hash, created_at FROM x402_receipts ORDER BY created_at DESC LIMIT 15"
     ).all<{ payer: string; amount_atomic: string; network: string; tx_hash: string; created_at: number }>(),
+    readRuntimeConfig(env),
+    env.DB.prepare(
+      "SELECT repo, ecosystem, pkg, source, patches_inserted, hit_yield, fail_streak, active, last_harvest_at, created_at FROM watch_repos ORDER BY active DESC, hit_yield DESC, patches_inserted DESC LIMIT 25"
+    )
+      .all<WatchRepoRow>()
+      .catch(() => ({ results: [] as WatchRepoRow[] })),
+    env.DB.prepare(
+      "SELECT id, hypothesis, action_type, payload_json, expected_impact, status, pr_or_issue_url, metrics_snapshot, created_at FROM profit_strategies ORDER BY created_at DESC LIMIT 10"
+    )
+      .all<ProfitStrategyRow>()
+      .catch(() => ({ results: [] as ProfitStrategyRow[] })),
+    env.DB.prepare(
+      "SELECT rail, meta FROM billing_events WHERE rail IN ('blocked_402', 'checkout_start', 'stripe_paid') AND meta != '' ORDER BY id DESC LIMIT 500"
+    )
+      .all<{ rail: string; meta: string }>()
+      .catch(() => ({ results: [] as Array<{ rail: string; meta: string }> })),
   ]);
 
   const statusBadge = (ok: boolean, labelYes = "稼働中", labelNo = "未設定") =>
@@ -587,6 +640,10 @@ export async function renderAdminDashboard(env: Env, issuedKey = ""): Promise<Re
   const activeCreditKeys = (keyRows.results || []).filter((k) => k.active === 1 && k.plan === "credits").length;
   const x402TotalUsdc = (x402Rows.results || []).reduce((acc, r) => acc + Number(r.amount_atomic || 0) / 1_000_000, 0);
   const blocked402Calls = railMap.get("blocked_402")?.calls || 0;
+  const checkoutStartCalls = railMap.get("checkout_start")?.calls || 0;
+  const stripePaidCalls = railMap.get("stripe_paid")?.calls || 0;
+  const checkoutCvr =
+    blocked402Calls > 0 ? `${((checkoutStartCalls / blocked402Calls) * 100).toFixed(1)}%` : "0.0%";
   const paidHits =
     (railMap.get("rapidapi")?.hits || 0) +
     (railMap.get("apify")?.hits || 0) +
@@ -603,6 +660,50 @@ export async function renderAdminDashboard(env: Env, issuedKey = ""): Promise<Re
   const railHtml = (railRows.results || [])
     .map(
       (r) => `<tr><td><strong>${escapeHtml(r.rail)}</strong></td><td>${r.calls}</td><td>${r.hits}</td><td>${r.saved.toLocaleString()}</td></tr>`
+    )
+    .join("");
+
+  const abStats: Record<string, { exposures: number; starts: number; paid: number }> = {
+    roi_first: { exposures: 0, starts: 0, paid: 0 },
+    credits_first: { exposures: 0, starts: 0, paid: 0 },
+    pay_as_you_go: { exposures: 0, starts: 0, paid: 0 },
+  };
+  for (const row of variantMetaRows.results || []) {
+    try {
+      const m = JSON.parse(row.meta) as { variant?: string };
+      if (!m.variant || !abStats[m.variant]) continue;
+      if (row.rail === "blocked_402") abStats[m.variant].exposures++;
+      else if (row.rail === "checkout_start") abStats[m.variant].starts++;
+      else if (row.rail === "stripe_paid") abStats[m.variant].paid++;
+    } catch {}
+  }
+  const abHtml = Object.entries(abStats)
+    .map(([v, s]) => {
+      const rate = s.exposures > 0 ? `${((s.starts / s.exposures) * 100).toFixed(1)}%` : "-";
+      return `<tr><td><code>${escapeHtml(v)}</code></td><td>${s.exposures}</td><td>${s.starts}</td><td>${s.paid}</td><td>${rate}</td></tr>`;
+    })
+    .join("");
+
+  const watchHtml = (watchRows.results || [])
+    .map(
+      (w) => `<tr>
+        <td><code>${escapeHtml(w.repo)}</code></td>
+        <td>${escapeHtml(w.ecosystem)} / ${escapeHtml(w.pkg)}</td>
+        <td>${escapeHtml(w.source)}</td>
+        <td>+${w.patches_inserted} / hit:${w.hit_yield} / fail:${w.fail_streak}</td>
+        <td>${statusBadge(w.active === 1, "監視中", "淘汰済")}</td>
+      </tr>`
+    )
+    .join("");
+
+  const strategyHtml = (strategyRows.results || [])
+    .map(
+      (s) => `<tr>
+        <td>${formatJst(s.created_at)}</td>
+        <td>${escapeHtml(s.action_type)}</td>
+        <td>${escapeHtml(s.hypothesis.slice(0, 110))}</td>
+        <td>${escapeHtml(s.status)}${s.pr_or_issue_url ? ` (<a href="${escapeHtml(s.pr_or_issue_url)}" target="_blank">Link</a>)` : ""}</td>
+      </tr>`
     )
     .join("");
 
@@ -695,7 +796,27 @@ export async function renderAdminDashboard(env: Env, issuedKey = ""): Promise<Re
       <div class="box"><div style="font-size:12px;color:#64748b;">有効 Stripe キー</div><div class="num">Pro ${activeProKeys} / Pack ${activeCreditKeys}</div></div>
       <div class="box"><div style="font-size:12px;color:#64748b;">x402 着金累計</div><div class="num">\$${x402TotalUsdc.toFixed(2)}</div></div>
       <div class="box"><div style="font-size:12px;color:#64748b;">有料解決コール数</div><div class="num">${paidHits} 回</div><div style="font-size:11px;color:#64748b;">従量換算約 \$${(paidHits * pricePerCall).toFixed(2)}</div></div>
-      <div class="box"><div style="font-size:12px;color:#64748b;">402 課金壁到達</div><div class="num">${blocked402Calls} 回</div></div>
+      <div class="box"><div style="font-size:12px;color:#64748b;">402 → 決済開始率</div><div class="num">${blocked402Calls} → ${checkoutStartCalls}</div><div style="font-size:11px;color:#64748b;">CVR ${checkoutCvr} / Stripe成約 ${stripePaidCalls}</div></div>
+    </div>
+
+    <div class="card">
+      <h2 style="margin-top:0;font-size:16px;">自律収益チューニング＆A/B実験状況</h2>
+      <form method="POST" action="/admin/config" style="display:flex;gap:10px;flex-wrap:wrap;align-items:center;margin-bottom:12px;">
+        <label style="font-size:13px;">日次無料枠 (1-20):
+          <input name="free_daily_quota" type="number" min="1" max="20" value="${runtimeCfg.freeDailyQuota}" style="width:70px;">
+        </label>
+        <label style="font-size:13px;">CTAバリアント:
+          <select name="cta_variant">
+            <option value="auto" ${runtimeCfg.ctaVariantSetting === "auto" ? "selected" : ""}>auto (A/B自動最適化)</option>
+            <option value="roi_first" ${runtimeCfg.ctaVariantSetting === "roi_first" ? "selected" : ""}>roi_first</option>
+            <option value="credits_first" ${runtimeCfg.ctaVariantSetting === "credits_first" ? "selected" : ""}>credits_first</option>
+            <option value="pay_as_you_go" ${runtimeCfg.ctaVariantSetting === "pay_as_you_go" ? "selected" : ""}>pay_as_you_go</option>
+          </select>
+        </label>
+        <button type="submit">設定反映</button>
+      </form>
+      <table><thead><tr><th>CTAバリアント</th><th>402表示</th><th>Checkout遷移</th><th>Stripe決済完了</th><th>遷移率</th></tr></thead>
+      <tbody>${abHtml}</tbody></table>
     </div>
 
     <div class="card">
@@ -721,6 +842,18 @@ export async function renderAdminDashboard(env: Env, issuedKey = ""): Promise<Re
       <h2 style="margin-top:0;font-size:16px;">課金レール別テレメトリ</h2>
       <table><thead><tr><th>課金レール</th><th>コール数</th><th>解決ヒット</th><th>節約トークン総数</th></tr></thead>
       <tbody>${railHtml || "<tr><td colspan='4'>まだアクセスはありません。</td></tr>"}</tbody></table>
+    </div>
+
+    <div class="card">
+      <h2 style="margin-top:0;font-size:16px;">動的ターゲットOSS監視リスト（自動発見・自動淘汰）</h2>
+      <table><thead><tr><th>リポジトリ</th><th>エコシステム / パッケージ</th><th>追加経路</th><th>歩留まり (追加 / Hit / 失敗)</th><th>状態</th></tr></thead>
+      <tbody>${watchHtml || "<tr><td colspan='5'>初回Harvester実行時に自動初期化されます。</td></tr>"}</tbody></table>
+    </div>
+
+    <div class="card">
+      <h2 style="margin-top:0;font-size:16px;">AI Profit Strategist 自律改善ログ</h2>
+      <table><thead><tr><th>日時(JST)</th><th>アクション</th><th>仮説・根拠</th><th>状態</th></tr></thead>
+      <tbody>${strategyHtml || "<tr><td colspan='4'>まだAI改善ログはありません。</td></tr>"}</tbody></table>
     </div>
 
     <div class="card">

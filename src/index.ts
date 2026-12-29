@@ -1,4 +1,10 @@
-import { runAutonomousHarvest, runEvolutionarySelection, upsertPatch } from "./harvester";
+import {
+  DEFAULT_WATCH_REPOS,
+  ensureWatchReposSeeded,
+  runAutonomousHarvest,
+  runEvolutionarySelection,
+  upsertPatch,
+} from "./harvester";
 import { handleMcpRpc } from "./mcp";
 import { renderLlmsTxt, renderOpenApiSpec } from "./openapi";
 import {
@@ -14,17 +20,21 @@ import {
   authenticateRequest,
   buildPaymentRequiredResponse,
   buildQuotaChargeStatement,
+  buildQuotaNotice,
   buildX402Requirements,
+  readRuntimeConfig,
   recordExplicitFeedback,
   resolveErrorCore,
+  safeInsertBillingEvent,
   settleX402Payment,
 } from "./resolver";
 import { executePromotedTool, PROMOTED_TOOL_CATALOG } from "./tools";
-import { Env } from "./types";
+import { CtaVariant, Env } from "./types";
 import {
   generateSecureKey,
   jsonResponse,
   parseCookies,
+  sha256Hex,
   timingSafeEqual,
   verifyStripeSignature,
 } from "./utils";
@@ -67,10 +77,12 @@ function extractApiKeyFromRequest(request: Request): string {
 
 async function createStripeCheckoutSession(
   env: Env,
-  opts: { plan?: string; currency?: string; email?: string }
+  opts: { plan?: string; currency?: string; email?: string; source?: string; variant?: string }
 ): Promise<{ ok: boolean; status: number; url?: string; id?: string; plan: string; currency: string; error?: string }> {
   const plan = opts.plan === "credits" ? "credits" : "pro";
   const currency = opts.currency === "jpy" ? "jpy" : "usd";
+  const source = String(opts.source || "direct").slice(0, 40);
+  const variant = String(opts.variant || "roi_first").slice(0, 40);
   const baseUrl = (env.PUBLIC_BASE_URL || "").replace(/\/$/, "");
 
   if (!env.STRIPE_SECRET_KEY) {
@@ -99,6 +111,8 @@ async function createStripeCheckoutSession(
     form.set("customer_creation", "always");
     form.set("metadata[plan]", "credits");
     form.set("metadata[calls]", String(creditsCalls));
+    form.set("metadata[source]", source);
+    form.set("metadata[variant]", variant);
     if (env.STRIPE_CREDITS_PRICE_ID) {
       form.set("line_items[0][price]", env.STRIPE_CREDITS_PRICE_ID);
       form.set("line_items[0][quantity]", "1");
@@ -119,6 +133,8 @@ async function createStripeCheckoutSession(
     form.set("mode", "subscription");
     form.set("metadata[plan]", "pro");
     form.set("metadata[calls]", "50000");
+    form.set("metadata[source]", source);
+    form.set("metadata[variant]", variant);
     if (env.STRIPE_PRO_PRICE_ID) {
       form.set("line_items[0][price]", env.STRIPE_PRO_PRICE_ID);
       form.set("line_items[0][quantity]", "1");
@@ -219,7 +235,7 @@ export default {
           "Access-Control-Allow-Headers":
             "Content-Type, Authorization, X-API-Key, X-RapidAPI-Proxy-Secret, X-RapidAPI-User, X-Apify-Secret, X-PAYMENT, PAYMENT-SIGNATURE, Payment-Authorization, X-Admin-Token, X-Ingest-Secret, Mcp-Session-Id",
           "Access-Control-Expose-Headers":
-            "PAYMENT-REQUIRED, PAYMENT-RESPONSE, X-PAYMENT-RESPONSE, X-Billing-Rail, X-Free-Remaining, X-Payment-Required, X-Price-USD",
+            "PAYMENT-REQUIRED, PAYMENT-RESPONSE, X-PAYMENT-RESPONSE, X-Billing-Rail, X-Free-Remaining, X-Payment-Required, X-Price-USD, X-CTA-Variant",
         },
       });
     }
@@ -375,6 +391,7 @@ export default {
       const stripeCreditsUrl =
         env.STRIPE_CREDITS_PAYMENT_LINK || (hasStripeDynamic ? `${base}/v1/checkout/start?plan=credits` : null);
       const creditsCalls = Number(env.STRIPE_CREDITS_CALLS || "500");
+      const runtimeCfg = await readRuntimeConfig(env);
 
       return discoveryJson({
         seller: {
@@ -386,8 +403,9 @@ export default {
         billing_policy: "No-Cure-No-Pay (cache miss does NOT consume quota or settle x402 USDC)",
         rails: {
           free_sandbox: {
-            enabled: Number(env.FREE_DAILY_QUOTA || "5") > 0,
-            daily_hits: Number(env.FREE_DAILY_QUOTA || "5"),
+            enabled: runtimeCfg.freeDailyQuota > 0,
+            daily_hits: runtimeCfg.freeDailyQuota,
+            cta_variant_mode: runtimeCfg.ctaVariantSetting,
           },
           stripe_pro: {
             enabled: Boolean(stripeProUrl),
@@ -436,7 +454,18 @@ export default {
       const plan = url.searchParams.get("plan") || "pro";
       const currency = url.searchParams.get("currency") || "usd";
       const email = url.searchParams.get("email") || undefined;
-      const res = await createStripeCheckoutSession(env, { plan, currency, email });
+      const source = url.searchParams.get("source") || "direct";
+      const variant = url.searchParams.get("variant") || "roi_first";
+      const res = await createStripeCheckoutSession(env, { plan, currency, email, source, variant });
+      const callerIp = request.headers.get("CF-Connecting-IP") || request.headers.get("X-Forwarded-For") || "unknown";
+      const ch = (await sha256Hex(`checkout:${callerIp}`)).slice(0, 16);
+      await safeInsertBillingEvent(env, {
+        rail: "checkout_start",
+        endpoint: "/v1/checkout/start",
+        callerHash: ch,
+        matched: res.ok ? 1 : 0,
+        meta: { plan: res.plan, currency: res.currency, source, variant },
+      });
       if (res.ok && res.url) {
         return Response.redirect(res.url, 302);
       }
@@ -444,8 +473,25 @@ export default {
     }
 
     if (request.method === "POST" && path === "/v1/checkout/session") {
-      const body = (await request.json().catch(() => ({}))) as { plan?: string; currency?: string; email?: string };
-      const res = await createStripeCheckoutSession(env, body || {});
+      const body = (await request.json().catch(() => ({}))) as {
+        plan?: string;
+        currency?: string;
+        email?: string;
+        source?: string;
+        variant?: string;
+      };
+      const source = body?.source || "api";
+      const variant = body?.variant || "roi_first";
+      const res = await createStripeCheckoutSession(env, { ...(body || {}), source, variant });
+      const callerIp = request.headers.get("CF-Connecting-IP") || request.headers.get("X-Forwarded-For") || "unknown";
+      const ch = (await sha256Hex(`checkout:${callerIp}`)).slice(0, 16);
+      await safeInsertBillingEvent(env, {
+        rail: "checkout_start",
+        endpoint: "/v1/checkout/session",
+        callerHash: ch,
+        matched: res.ok ? 1 : 0,
+        meta: { plan: res.plan, currency: res.currency, source, variant },
+      });
       if (!res.ok) return jsonResponse({ error: res.error }, res.status);
       return jsonResponse({
         checkout_url: res.url,
@@ -542,12 +588,15 @@ export default {
     if (request.method === "POST" && path === "/v1/resolve") {
       const auth = await authenticateRequest(request, env);
       if (!auth.allowed) {
-        await env.DB.prepare(
-          "INSERT INTO billing_events (rail, endpoint, caller_hash, matched, tokens_saved, created_at) VALUES ('blocked_402', '/v1/resolve', ?, 0, 0, ?)"
-        )
-          .bind(auth.callerHash, Math.floor(Date.now() / 1000))
-          .run();
-        return buildPaymentRequiredResponse(env, auth.paymentError, request.url);
+        await safeInsertBillingEvent(env, {
+          rail: "blocked_402",
+          endpoint: "/v1/resolve",
+          callerHash: auth.callerHash,
+          meta: { variant: auth.ctaVariant || "roi_first" },
+        });
+        return buildPaymentRequiredResponse(env, auth.paymentError, request.url, {
+          ctaVariant: auth.ctaVariant,
+        });
       }
 
       const body = (await request.json().catch(() => null)) as Record<string, unknown> | null;
@@ -573,7 +622,9 @@ export default {
       if (auth.x402Pending && result.status === "resolved") {
         const settle = await settleX402Payment(env, auth.x402Pending);
         if (!settle.settled) {
-          return buildPaymentRequiredResponse(env, settle.reason || "x402 settlement failed", request.url);
+          return buildPaymentRequiredResponse(env, settle.reason || "x402 settlement failed", request.url, {
+            ctaVariant: auth.ctaVariant,
+          });
         }
         settleHeaders = settle.headers;
       }
@@ -583,10 +634,13 @@ export default {
         auth.remainingFree !== undefined
           ? Math.max(0, auth.remainingFree - (chargedFree ? 1 : 0))
           : undefined;
+      const quotaNotice = buildQuotaNotice(env, auth, chargedFree);
+      const payload = quotaNotice ? { ...result, quota_notice: quotaNotice } : result;
 
-      return jsonResponse(result, 200, {
+      return jsonResponse(payload, 200, {
         "X-Billing-Rail": auth.rail,
         ...(remainingAfter !== undefined ? { "X-Free-Remaining": String(remainingAfter) } : {}),
+        ...(auth.ctaVariant ? { "X-CTA-Variant": auth.ctaVariant } : {}),
         ...settleHeaders,
       });
     }
@@ -595,12 +649,15 @@ export default {
     if (request.method === "POST" && path === "/v1/tools/execute") {
       const auth = await authenticateRequest(request, env);
       if (!auth.allowed) {
-        await env.DB.prepare(
-          "INSERT INTO billing_events (rail, endpoint, caller_hash, matched, tokens_saved, created_at) VALUES ('blocked_402', '/v1/tools/execute', ?, 0, 0, ?)"
-        )
-          .bind(auth.callerHash, Math.floor(Date.now() / 1000))
-          .run();
-        return buildPaymentRequiredResponse(env, auth.paymentError, request.url);
+        await safeInsertBillingEvent(env, {
+          rail: "blocked_402",
+          endpoint: "/v1/tools/execute",
+          callerHash: auth.callerHash,
+          meta: { variant: auth.ctaVariant || "roi_first" },
+        });
+        return buildPaymentRequiredResponse(env, auth.paymentError, request.url, {
+          ctaVariant: auth.ctaVariant,
+        });
       }
 
       const body = (await request.json().catch(() => null)) as Record<string, unknown> | null;
@@ -621,7 +678,9 @@ export default {
       if (auth.x402Pending && execRes.ok) {
         const settle = await settleX402Payment(env, auth.x402Pending);
         if (!settle.settled) {
-          return buildPaymentRequiredResponse(env, settle.reason || "x402 settlement failed", request.url);
+          return buildPaymentRequiredResponse(env, settle.reason || "x402 settlement failed", request.url, {
+            ctaVariant: auth.ctaVariant,
+          });
         }
         settleHeaders = settle.headers;
       }
@@ -630,10 +689,13 @@ export default {
         auth.remainingFree !== undefined
           ? Math.max(0, auth.remainingFree - (execRes.ok ? 1 : 0))
           : undefined;
+      const quotaNotice = execRes.ok ? buildQuotaNotice(env, auth, true) : undefined;
+      const payload = quotaNotice ? { ...execRes.body, quota_notice: quotaNotice } : execRes.body;
 
-      return jsonResponse(execRes.body, execRes.status, {
+      return jsonResponse(payload, execRes.status, {
         "X-Billing-Rail": auth.rail,
         ...(remainingAfter !== undefined ? { "X-Free-Remaining": String(remainingAfter) } : {}),
+        ...(auth.ctaVariant ? { "X-CTA-Variant": auth.ctaVariant } : {}),
         ...settleHeaders,
       });
     }
@@ -821,6 +883,224 @@ export default {
       return jsonResponse({ ok: true, inserted, resolvedQueue, evolution: evo });
     }
 
+    if (request.method === "GET" && path === "/v1/internal/telemetry") {
+      if (!isValidIngest(request, env)) return jsonResponse({ error: "Unauthorized" }, 401);
+      await ensureWatchReposSeeded(env);
+      const nowSec = Math.floor(Date.now() / 1000);
+      const sevenDaysAgo = nowSec - 7 * 86400;
+      const fourteenDaysAgo = nowSec - 14 * 86400;
+
+      const [
+        patchCnt,
+        keyCnt,
+        x402Sum,
+        funnel7dRes,
+        variant14dRes,
+        queueRes,
+        topPatchRes,
+        deadPatchRes,
+        watchRes,
+        stratRes,
+        runtimeCfg,
+      ] = await Promise.all([
+        env.DB.prepare("SELECT COUNT(*) as cnt FROM error_patches WHERE verified = 1").first<{ cnt: number }>(),
+        env.DB.prepare("SELECT COUNT(*) as cnt FROM api_keys WHERE active = 1").first<{ cnt: number }>(),
+        env.DB.prepare("SELECT COALESCE(SUM(CAST(amount_atomic AS INTEGER)), 0) as sum_atomic FROM x402_receipts")
+          .first<{ sum_atomic: number }>()
+          .catch(() => ({ sum_atomic: 0 })),
+        env.DB.prepare(
+          "SELECT rail, COUNT(*) as calls, SUM(matched) as hits, COALESCE(SUM(tokens_saved), 0) as saved FROM billing_events WHERE created_at >= ? GROUP BY rail"
+        )
+          .bind(sevenDaysAgo)
+          .all<{ rail: string; calls: number; hits: number; saved: number }>(),
+        env.DB.prepare(
+          "SELECT rail, meta FROM billing_events WHERE created_at >= ? AND rail IN ('blocked_402', 'checkout_start', 'stripe_paid') AND meta != ''"
+        )
+          .bind(fourteenDaysAgo)
+          .all<{ rail: string; meta: string }>(),
+        env.DB.prepare(
+          "SELECT fingerprint, ecosystem, package_name, error_code, normalized_error, demand_count, unique_callers, attempt_count, status FROM unknown_error_queue ORDER BY demand_count DESC, unique_callers DESC LIMIT 15"
+        ).all(),
+        env.DB.prepare(
+          "SELECT fingerprint, ecosystem, package_name, error_code, lifecycle, hit_count, feedback_pos, feedback_neg FROM error_patches WHERE verified = 1 ORDER BY hit_count DESC LIMIT 15"
+        ).all(),
+        env.DB.prepare(
+          "SELECT fingerprint, ecosystem, package_name, error_code, hit_count, feedback_pos, feedback_neg FROM error_patches WHERE verified = 1 AND feedback_neg > feedback_pos LIMIT 10"
+        ).all(),
+        env.DB.prepare(
+          "SELECT repo, ecosystem, pkg, source, patches_inserted, hit_yield, fail_streak, active, last_harvest_at FROM watch_repos ORDER BY active DESC, hit_yield DESC, patches_inserted DESC LIMIT 40"
+        )
+          .all()
+          .catch(() => ({ results: DEFAULT_WATCH_REPOS.map((r) => ({ ...r, source: "seed", active: 1 })) })),
+        env.DB.prepare(
+          "SELECT id, hypothesis, action_type, expected_impact, status, pr_or_issue_url, created_at FROM profit_strategies ORDER BY created_at DESC LIMIT 12"
+        )
+          .all()
+          .catch(() => ({ results: [] })),
+        readRuntimeConfig(env),
+      ]);
+
+      const ctaVariants: Record<CtaVariant, { exposures: number; checkout_starts: number; paid: number }> = {
+        roi_first: { exposures: 0, checkout_starts: 0, paid: 0 },
+        credits_first: { exposures: 0, checkout_starts: 0, paid: 0 },
+        pay_as_you_go: { exposures: 0, checkout_starts: 0, paid: 0 },
+      };
+      for (const row of variant14dRes.results || []) {
+        try {
+          const parsed = JSON.parse(row.meta) as { variant?: string };
+          const v = parsed.variant as CtaVariant | undefined;
+          if (!v || !ctaVariants[v]) continue;
+          if (row.rail === "blocked_402") ctaVariants[v].exposures++;
+          else if (row.rail === "checkout_start") ctaVariants[v].checkout_starts++;
+          else if (row.rail === "stripe_paid") ctaVariants[v].paid++;
+        } catch {}
+      }
+
+      return jsonResponse({
+        timestamp: nowSec,
+        runtime_config: runtimeCfg,
+        summary: {
+          verified_patches: patchCnt?.cnt || 0,
+          active_api_keys: keyCnt?.cnt || 0,
+          x402_total_usdc: Number(((x402Sum?.sum_atomic || 0) / 1_000_000).toFixed(4)),
+        },
+        funnel_7d: funnel7dRes.results || [],
+        cta_variants_14d: ctaVariants,
+        top_queue: queueRes.results || [],
+        top_patches: topPatchRes.results || [],
+        low_rated_patches: deadPatchRes.results || [],
+        watch_repos: watchRes.results || [],
+        recent_strategies: stratRes.results || [],
+      });
+    }
+
+    if (path === "/v1/internal/watch-repos") {
+      if (!isValidIngest(request, env)) return jsonResponse({ error: "Unauthorized" }, 401);
+      await ensureWatchReposSeeded(env);
+      if (request.method === "GET") {
+        const rows = await env.DB.prepare(
+          "SELECT repo, ecosystem, pkg, source, patches_inserted, hit_yield, fail_streak, active, last_harvest_at, created_at FROM watch_repos ORDER BY active DESC, hit_yield DESC, last_harvest_at ASC"
+        ).all();
+        return jsonResponse({ watch_repos: rows.results || [] });
+      }
+      if (request.method === "POST") {
+        const body = (await request.json().catch(() => null)) as {
+          add?: Array<{ repo: string; ecosystem: string; pkg: string; source?: string }>;
+          deactivate?: string[];
+        } | null;
+        const nowSec = Math.floor(Date.now() / 1000);
+        let added = 0;
+        let deactivated = 0;
+        for (const r of body?.add || []) {
+          if (!r?.repo || !/^[\w.-]+\/[\w.-]+$/.test(r.repo)) continue;
+          const res = await env.DB.prepare(
+            `INSERT INTO watch_repos (repo, ecosystem, pkg, source, active, created_at)
+             VALUES (?, ?, ?, ?, 1, ?)
+             ON CONFLICT(repo) DO UPDATE SET active = 1, fail_streak = 0, ecosystem = excluded.ecosystem, pkg = excluded.pkg`
+          )
+            .bind(r.repo, r.ecosystem || "node", r.pkg || r.repo.split("/")[1] || "unknown", r.source || "ai_strategist", nowSec)
+            .run();
+          if (res.meta?.changes) added++;
+        }
+        for (const repo of body?.deactivate || []) {
+          const res = await env.DB.prepare("UPDATE watch_repos SET active = 0 WHERE repo = ?").bind(repo).run();
+          if (res.meta?.changes) deactivated++;
+        }
+        return jsonResponse({ ok: true, added, deactivated });
+      }
+    }
+
+    if (request.method === "POST" && path === "/v1/internal/strategy") {
+      if (!isValidIngest(request, env)) return jsonResponse({ error: "Unauthorized" }, 401);
+      const nowSec = Math.floor(Date.now() / 1000);
+      const body = (await request.json().catch(() => null)) as {
+        hypothesis?: string;
+        action_type?: string;
+        expected_impact?: string;
+        status?: string;
+        pr_or_issue_url?: string;
+        metrics_snapshot?: unknown;
+        tune?: {
+          free_daily_quota?: number;
+          cta_variant?: string;
+          reason?: string;
+        };
+        add_watch_repos?: Array<{ repo: string; ecosystem: string; pkg: string }>;
+      } | null;
+
+      if (!body || !body.hypothesis) {
+        return jsonResponse({ error: "Missing required field: hypothesis" }, 400);
+      }
+
+      const appliedTuning: Record<string, string> = {};
+      if (body.tune) {
+        const reason = String(body.tune.reason || body.hypothesis).slice(0, 240);
+        if (body.tune.free_daily_quota !== undefined) {
+          const q = Number(body.tune.free_daily_quota);
+          if (Number.isFinite(q) && q >= 2 && q <= 12) {
+            const clamped = String(Math.round(q));
+            await env.DB.prepare(
+              `INSERT INTO runtime_config (key, value, updated_by, reason, updated_at)
+               VALUES ('free_daily_quota', ?, 'ai-strategist', ?, ?)
+               ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_by = excluded.updated_by, reason = excluded.reason, updated_at = excluded.updated_at`
+            )
+              .bind(clamped, reason, nowSec)
+              .run();
+            appliedTuning.free_daily_quota = clamped;
+          }
+        }
+        if (
+          body.tune.cta_variant &&
+          ["auto", "roi_first", "credits_first", "pay_as_you_go"].includes(body.tune.cta_variant)
+        ) {
+          await env.DB.prepare(
+            `INSERT INTO runtime_config (key, value, updated_by, reason, updated_at)
+             VALUES ('cta_variant', ?, 'ai-strategist', ?, ?)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_by = excluded.updated_by, reason = excluded.reason, updated_at = excluded.updated_at`
+          )
+            .bind(body.tune.cta_variant, reason, nowSec)
+            .run();
+          appliedTuning.cta_variant = body.tune.cta_variant;
+        }
+      }
+
+      let reposAdded = 0;
+      for (const r of body.add_watch_repos || []) {
+        if (!r?.repo || !/^[\w.-]+\/[\w.-]+$/.test(r.repo)) continue;
+        await env.DB.prepare(
+          `INSERT OR IGNORE INTO watch_repos (repo, ecosystem, pkg, source, active, created_at)
+           VALUES (?, ?, ?, 'ai_strategist', 1, ?)`
+        )
+          .bind(r.repo, r.ecosystem || "node", r.pkg || r.repo.split("/")[1] || "unknown", nowSec)
+          .run();
+        reposAdded++;
+      }
+
+      const ins = await env.DB.prepare(
+        `INSERT INTO profit_strategies (
+          hypothesis, action_type, payload_json, expected_impact, status, pr_or_issue_url, metrics_snapshot, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+        .bind(
+          String(body.hypothesis).slice(0, 500),
+          String(body.action_type || "pr_proposal").slice(0, 60),
+          JSON.stringify({ appliedTuning, add_watch_repos: body.add_watch_repos || [] }).slice(0, 1500),
+          String(body.expected_impact || "").slice(0, 300),
+          String(body.status || (Object.keys(appliedTuning).length || reposAdded ? "applied" : "proposed")).slice(0, 40),
+          String(body.pr_or_issue_url || "").slice(0, 300),
+          body.metrics_snapshot ? JSON.stringify(body.metrics_snapshot).slice(0, 1500) : "",
+          nowSec
+        )
+        .run();
+
+      return jsonResponse({
+        ok: true,
+        strategy_id: ins.meta?.last_row_id || null,
+        appliedTuning,
+        reposAdded,
+      });
+    }
+
     // 10. Stripe Direct Billing Webhook (冪等キー発行＋クレジットパック対応＋メール送信＋更新リセット＋解約停止)
     if (request.method === "POST" && path === "/webhook/stripe") {
       if (!env.STRIPE_WEBHOOK_SECRET) return jsonResponse({ error: "Not configured" }, 503);
@@ -862,10 +1142,27 @@ export default {
           )
           .run();
 
-        if (ins.meta?.changes && ins.meta.changes > 0 && email) {
-          const emailJob = sendApiKeyEmail(env, email, newKey, plan, limit);
-          if (ctx) ctx.waitUntil(emailJob);
-          else await emailJob;
+        if (ins.meta?.changes && ins.meta.changes > 0) {
+          const ch = (await sha256Hex(`key:${newKey}`)).slice(0, 16);
+          await safeInsertBillingEvent(env, {
+            rail: "stripe_paid",
+            endpoint: "/webhook/stripe",
+            callerHash: ch,
+            matched: 1,
+            meta: {
+              plan,
+              currency: String(o.currency || ""),
+              amount_total: Number(o.amount_total || 0),
+              source: meta.source || "unknown",
+              variant: meta.variant || "unknown",
+            },
+            createdAt: nowSec,
+          });
+          if (email) {
+            const emailJob = sendApiKeyEmail(env, email, newKey, plan, limit);
+            if (ctx) ctx.waitUntil(emailJob);
+            else await emailJob;
+          }
         }
       } else if (ev.type === "invoice.payment_succeeded") {
         const subId = String(ev.data.object.subscription || "");
@@ -928,6 +1225,32 @@ export default {
         const stats = await runAutonomousHarvest(env);
         if (request.method === "POST") return Response.redirect(`${url.origin}/admin`, 302);
         return jsonResponse({ ok: true, stats });
+      }
+
+      if (path === "/admin/config" && request.method === "POST") {
+        const fd = await request.formData();
+        const quotaRaw = Number(fd.get("free_daily_quota"));
+        const ctaRaw = String(fd.get("cta_variant") || "auto").trim();
+        const nowSec = Math.floor(Date.now() / 1000);
+        if (Number.isFinite(quotaRaw) && quotaRaw >= 1 && quotaRaw <= 20) {
+          await env.DB.prepare(
+            `INSERT INTO runtime_config (key, value, updated_by, reason, updated_at)
+             VALUES ('free_daily_quota', ?, 'admin', 'manual admin update', ?)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_by = excluded.updated_by, reason = excluded.reason, updated_at = excluded.updated_at`
+          )
+            .bind(String(Math.round(quotaRaw)), nowSec)
+            .run();
+        }
+        if (["auto", "roi_first", "credits_first", "pay_as_you_go"].includes(ctaRaw)) {
+          await env.DB.prepare(
+            `INSERT INTO runtime_config (key, value, updated_by, reason, updated_at)
+             VALUES ('cta_variant', ?, 'admin', 'manual admin update', ?)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_by = excluded.updated_by, reason = excluded.reason, updated_at = excluded.updated_at`
+          )
+            .bind(ctaRaw, nowSec)
+            .run();
+        }
+        return Response.redirect(`${url.origin}/admin`, 302);
       }
 
       if (path === "/admin/keys/issue" && request.method === "POST") {
