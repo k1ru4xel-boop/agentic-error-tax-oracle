@@ -2,6 +2,17 @@ import { PROMOTED_TOOL_CATALOG } from "./tools";
 import { Env, ErrorPatchRow, QueueRow } from "./types";
 import { escapeHtml, formatJst, generateSecureKey } from "./utils";
 
+function getStripeCheckoutUrls(env: Env, baseUrl: string) {
+  const hasSecret = Boolean(env.STRIPE_SECRET_KEY);
+  const proUrl = env.STRIPE_PAYMENT_LINK || (hasSecret ? `${baseUrl}/v1/checkout/start?plan=pro&currency=usd` : "");
+  const proJpyUrl = env.STRIPE_PAYMENT_LINK || (hasSecret ? `${baseUrl}/v1/checkout/start?plan=pro&currency=jpy` : "");
+  const creditsUrl =
+    env.STRIPE_CREDITS_PAYMENT_LINK || (hasSecret ? `${baseUrl}/v1/checkout/start?plan=credits&currency=usd` : "");
+  const creditsJpyUrl =
+    env.STRIPE_CREDITS_PAYMENT_LINK || (hasSecret ? `${baseUrl}/v1/checkout/start?plan=credits&currency=jpy` : "");
+  return { hasSecret, proUrl, proJpyUrl, creditsUrl, creditsJpyUrl };
+}
+
 export async function renderLandingPage(env: Env): Promise<Response> {
   const [patchCnt, hitStats, ecoStats, topFixes] = await Promise.all([
     env.DB.prepare("SELECT COUNT(*) as cnt FROM error_patches WHERE verified = 1").first<{ cnt: number }>(),
@@ -17,6 +28,13 @@ export async function renderLandingPage(env: Env): Promise<Response> {
   ]);
 
   const baseUrl = (env.PUBLIC_BASE_URL || "").replace(/\/$/, "");
+  const stripe = getStripeCheckoutUrls(env, baseUrl);
+  const proUsd = env.STRIPE_PRO_PRICE_USD || "19";
+  const proJpy = Number(env.STRIPE_PRO_PRICE_JPY || "2980").toLocaleString();
+  const crUsd = env.STRIPE_CREDITS_PRICE_USD || "9";
+  const crJpy = Number(env.STRIPE_CREDITS_PRICE_JPY || "1500").toLocaleString();
+  const crCalls = Number(env.STRIPE_CREDITS_CALLS || "500").toLocaleString();
+
   const ecoBadges = (ecoStats.results || [])
     .map((r) => `<span class="badge">${escapeHtml(r.ecosystem)}: ${r.cnt}</span>`)
     .join("");
@@ -38,13 +56,15 @@ export async function renderLandingPage(env: Env): Promise<Response> {
     })
     .join("");
 
+  const x402Address = (env.X402_PAY_TO_ADDRESS || "").trim();
+
   const html = `<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>${escapeHtml(env.ORACLE_NAME || "ErrorTax Oracle")} — Deterministic Error Patch API, JP M2M Tools & MCP</title>
-<meta name="description" content="Stop burning 5,000+ LLM tokens retrying library breaking changes and Japanese API quirks. Instant verified JSON code patches & deterministic Japanese M2M tools via REST, MCP, and RapidAPI.">
+<meta name="description" content="Stop burning 5,000+ LLM tokens retrying library breaking changes and Japanese API quirks. Instant verified JSON code patches & deterministic Japanese M2M tools via REST, MCP, Stripe, x402, Apify, and RapidAPI.">
 <style>
   body { font-family: ui-sans-serif, system-ui, -apple-system, sans-serif; background: #020617; color: #e2e8f0; margin: 0; line-height: 1.6; }
   .wrap { max-width: 960px; margin: 0 auto; padding: 32px 20px 60px; }
@@ -67,15 +87,17 @@ export async function renderLandingPage(env: Env): Promise<Response> {
     <strong style="font-size:18px;color:#fff;">⚡ ${escapeHtml(env.ORACLE_NAME || "ErrorTax Oracle")}</strong>
     <div class="muted">
       <a href="/openapi.json">OpenAPI 3.1</a> ·
+      <a href="/.well-known/mcp/server-card.json">MCP Card</a> ·
+      <a href="/.well-known/x402">x402</a> ·
+      <a href="/api/v1/catalog">Pricing API</a> ·
       <a href="/llms.txt">llms.txt</a> ·
-      <a href="/sitemap.xml">Sitemap</a> ·
-      <a href="/v1/stats">Live Stats</a>
+      <a href="/sitemap.xml">Sitemap</a>
     </div>
   </div>
 
   <div class="card">
     <h1 style="margin:0 0 8px;font-size:26px;color:#fff;">Token-Arbitrage Error Oracle &amp; Japanese M2M Execution Engine</h1>
-    <p class="muted" style="margin:0 0 12px;">AI coding agents waste $0.15–$0.50 in retry tokens on breaking library changes &amp; Japanese API quirks. Query verified deterministic patches or execute Japanese business validators in &lt;15ms for $${escapeHtml(env.PRICE_PER_CALL_USD || "0.03")} (No-Cure-No-Pay: misses do not consume quota).</p>
+    <p class="muted" style="margin:0 0 12px;">AI coding agents waste $0.15–$0.50 in retry tokens on breaking library changes &amp; Japanese API quirks. Query verified deterministic patches or execute Japanese business validators in &lt;15ms for $${escapeHtml(env.PRICE_PER_CALL_USD || "0.03")} (No-Cure-No-Pay: misses do not consume quota or settle x402 USDC).</p>
     <div>${ecoBadges}</div>
     <div class="kpi">
       <div class="card" style="margin:0;"><div class="muted">Verified Patches</div><div class="val">${patchCnt?.cnt || 0}</div></div>
@@ -103,20 +125,39 @@ export async function renderLandingPage(env: Env): Promise<Response> {
   </div>
 
   <div class="card" id="connect">
-    <h2 style="margin-top:0;font-size:18px;color:#fff;">Connect Your AI Agent (MCP / CLI / REST / RapidAPI)</h2>
-    <p class="muted">Add directly to Claude Desktop, Cursor, Windsurf, or any MCP-compatible autonomous agent:</p>
+    <h2 style="margin-top:0;font-size:18px;color:#fff;">Connect Your AI Agent &amp; Upgrade Rails</h2>
+    <p class="muted">Add directly to Claude Desktop, Cursor, Windsurf, or any MCP-compatible autonomous agent (Streamable HTTP):</p>
     <pre>{
   "mcpServers": {
     "error-tax-oracle": {
       "url": "${escapeHtml(baseUrl)}/mcp",
-      "headers": { "X-API-Key": "YOUR_PRO_KEY_OR_OMIT_FOR_FREE_TIER" }
+      "headers": { "X-API-Key": "YOUR_API_KEY_OR_OMIT_FOR_FREE_TIER" }
     }
   }
 }</pre>
     <div style="display:flex;gap:10px;flex-wrap:wrap;">
-      ${env.RAPIDAPI_LISTING_URL ? `<a class="btn" href="${escapeHtml(env.RAPIDAPI_LISTING_URL)}" target="_blank">Subscribe on RapidAPI</a>` : ""}
+      ${stripe.proUrl ? `<a class="btn" style="background:#635bff;" href="${escapeHtml(stripe.proUrl)}">Pro 50,000/mo ($${escapeHtml(proUsd)}/mo)</a>` : ""}
+      ${stripe.hasSecret && !env.STRIPE_PAYMENT_LINK ? `<a class="btn" style="background:#4f46e5;" href="${escapeHtml(stripe.proJpyUrl)}">Pro 月額プラン (¥${escapeHtml(proJpy)}/月)</a>` : ""}
+      ${stripe.creditsUrl ? `<a class="btn" style="background:#0284c7;" href="${escapeHtml(stripe.creditsUrl)}">${escapeHtml(crCalls)} Credits Pack ($${escapeHtml(crUsd)} / ¥${escapeHtml(crJpy)})</a>` : ""}
       ${env.APIFY_ACTOR_URL ? `<a class="btn" style="background:#0f766e;" href="${escapeHtml(env.APIFY_ACTOR_URL)}" target="_blank">Run on Apify Store</a>` : ""}
-      ${env.STRIPE_PAYMENT_LINK ? `<a class="btn" style="background:#635bff;" href="${escapeHtml(env.STRIPE_PAYMENT_LINK)}" target="_blank">Get Direct Pro API Key (Stripe)</a>` : ""}
+      ${env.RAPIDAPI_LISTING_URL ? `<a class="btn" href="${escapeHtml(env.RAPIDAPI_LISTING_URL)}" target="_blank">Subscribe on RapidAPI</a>` : ""}
+    </div>
+    ${
+      x402Address
+        ? `<div style="margin-top:14px;padding:12px;border:1px solid #1e293b;border-radius:8px;background:#020617;">
+            <strong style="color:#38bdf8;font-size:13px;">⚡ x402 Autonomic Machine Payment Enabled (v1 &amp; v2)</strong>
+            <div class="muted" style="font-size:12px;">Network: <code>${escapeHtml(env.X402_NETWORK || "base")}</code> · Asset: USDC · Price: $${escapeHtml(env.PRICE_PER_CALL_USD || "0.03")}/cure · Headers: <code>PAYMENT-SIGNATURE</code> / <code>X-PAYMENT</code> · Manifest: <a href="/.well-known/x402">/.well-known/x402</a></div>
+          </div>`
+        : ""
+    }
+    <div style="margin-top:16px;padding-top:14px;border-top:1px solid #1e293b;">
+      <strong style="font-size:14px;color:#fff;">Check API Key Quota / Manage Subscription</strong>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-top:6px;">
+        <input id="keyCheckInput" placeholder="eto_pro_... or eto_crd_..." style="flex:1;min-width:220px;margin-top:0;">
+        <button id="checkKeyBtn" style="margin-top:0;background:#334155;">Check Usage</button>
+        ${stripe.hasSecret ? `<button id="portalBtn" style="margin-top:0;background:#475569;">Manage Billing</button>` : ""}
+      </div>
+      <pre id="keyCheckOut" style="display:none;margin-top:10px;"></pre>
     </div>
   </div>
 
@@ -141,6 +182,30 @@ document.getElementById('testBtn').addEventListener('click', async () => {
   const text = await res.text();
   out.textContent = 'HTTP ' + res.status + '\\n' + text;
 });
+document.getElementById('checkKeyBtn').addEventListener('click', async () => {
+  const key = document.getElementById('keyCheckInput').value.trim();
+  const out = document.getElementById('keyCheckOut');
+  out.style.display = 'block';
+  if (!key) { out.textContent = 'Enter your eto_pro_... or eto_crd_... API key first.'; return; }
+  const res = await fetch('/v1/keys/usage', { headers: { 'X-API-Key': key } });
+  out.textContent = await res.text();
+});
+const portalBtn = document.getElementById('portalBtn');
+if (portalBtn) {
+  portalBtn.addEventListener('click', async () => {
+    const key = document.getElementById('keyCheckInput').value.trim();
+    const out = document.getElementById('keyCheckOut');
+    out.style.display = 'block';
+    if (!key) { out.textContent = 'Enter your Stripe Pro API key to open Customer Portal.'; return; }
+    const res = await fetch('/v1/billing/portal', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ api_key: key })
+    });
+    const j = await res.json();
+    if (j.url) { location.href = j.url; } else { out.textContent = JSON.stringify(j, null, 2); }
+  });
+}
 </script>
 </body>
 </html>`;
@@ -166,6 +231,7 @@ export async function renderFixDetailPage(
   }
 
   const baseUrl = (env.PUBLIC_BASE_URL || "").replace(/\/$/, "");
+  const stripe = getStripeCheckoutUrls(env, baseUrl);
   const canonical = `${baseUrl}/fixes/${encodeURIComponent(patch.ecosystem)}/${encodeURIComponent(patch.slug || patch.fingerprint)}`;
   const title = `Fix ${patch.package_name} ${patch.error_code || patch.error_pattern.slice(0, 48)} — ErrorTax Oracle`;
 
@@ -184,7 +250,7 @@ export async function renderFixDetailPage(
   pre { background: #020617; border: 1px solid #1e293b; padding: 14px; border-radius: 8px; overflow-x: auto; font-size: 13px; color: #a5f3fc; }
   .badge { display: inline-block; background: #1e293b; color: #7dd3fc; border: 1px solid #334155; padding: 2px 10px; border-radius: 999px; font-size: 12px; margin-right: 6px; }
   a { color: #38bdf8; }
-  .btn { display: inline-block; background: #2563eb; color: #fff; text-decoration: none; padding: 10px 16px; border-radius: 8px; font-weight: 700; font-size: 13px; margin-right: 8px; }
+  .btn { display: inline-block; background: #2563eb; color: #fff; text-decoration: none; padding: 10px 16px; border-radius: 8px; font-weight: 700; font-size: 13px; margin-right: 8px; margin-top: 8px; }
 </style>
 </head>
 <body>
@@ -211,7 +277,9 @@ export async function renderFixDetailPage(
   -H "Content-Type: application/json" \\
   -d '{"ecosystem":"${escapeHtml(patch.ecosystem)}","package_name":"${escapeHtml(patch.package_name)}","error_message":"${escapeHtml(patch.error_pattern.slice(0, 120))}"}'</pre>
     <div>
-      ${env.STRIPE_PAYMENT_LINK ? `<a class="btn" href="${escapeHtml(env.STRIPE_PAYMENT_LINK)}">Get Pro API Key</a>` : ""}
+      ${stripe.proUrl ? `<a class="btn" style="background:#635bff;" href="${escapeHtml(stripe.proUrl)}">Get Pro API Key</a>` : ""}
+      ${stripe.creditsUrl ? `<a class="btn" style="background:#0284c7;" href="${escapeHtml(stripe.creditsUrl)}">Buy Credit Pack</a>` : ""}
+      ${env.APIFY_ACTOR_URL ? `<a class="btn" style="background:#0f766e;" href="${escapeHtml(env.APIFY_ACTOR_URL)}">Run on Apify</a>` : ""}
       ${env.RAPIDAPI_LISTING_URL ? `<a class="btn" style="background:#0f766e;" href="${escapeHtml(env.RAPIDAPI_LISTING_URL)}">Subscribe on RapidAPI</a>` : ""}
       <a class="btn" style="background:#334155;" href="/#connect">Connect via MCP</a>
     </div>
@@ -281,25 +349,33 @@ export async function renderCheckoutSuccessPage(env: Env, sessionId: string): Pr
       if (sRes.ok) {
         const session = (await sRes.json()) as {
           id?: string;
+          mode?: string;
           payment_status?: string;
           customer?: string;
           subscription?: string;
           customer_email?: string;
           customer_details?: { email?: string };
+          metadata?: { plan?: string; calls?: string };
         };
         if (session.payment_status === "paid") {
-          const newKey = generateSecureKey("eto_pro_");
+          const isCredits = session.mode === "payment" || session.metadata?.plan === "credits";
+          const plan = isCredits ? "credits" : session.metadata?.plan || "pro";
+          const defaultLimit = isCredits ? Number(env.STRIPE_CREDITS_CALLS || "500") : 50000;
+          const limit = Math.max(10, Number(session.metadata?.calls || defaultLimit));
+          const newKey = generateSecureKey(isCredits ? "eto_crd_" : "eto_pro_");
           const email = session.customer_details?.email || session.customer_email || "";
           const nowSec = Math.floor(Date.now() / 1000);
           await env.DB.prepare(
             `INSERT OR IGNORE INTO api_keys (
               api_key, owner_email, plan, monthly_limit, usage_count, period_start,
               stripe_customer_id, stripe_subscription_id, stripe_checkout_session_id, active, created_at
-            ) VALUES (?, ?, 'pro', 50000, 0, ?, ?, ?, ?, 1, ?)`
+            ) VALUES (?, ?, ?, ?, 0, ?, ?, ?, ?, 1, ?)`
           )
             .bind(
               newKey,
               email,
+              plan,
+              limit,
               nowSec,
               String(session.customer || ""),
               String(session.subscription || ""),
@@ -325,15 +401,20 @@ export async function renderCheckoutSuccessPage(env: Env, sessionId: string): Pr
       `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta http-equiv="refresh" content="3"><title>Activating API Key...</title></head>
       <body style="font-family:system-ui;background:#020617;color:#e2e8f0;display:flex;align-items:center;justify-content:center;min-height:100vh;">
       <div style="background:#0f172a;border:1px solid #1e293b;padding:28px;border-radius:12px;max-width:480px;text-align:center;">
-        <h2>Payment confirmed — activating your Pro API Key...</h2>
-        <p style="color:#94a3b8;">Waiting for Stripe webhook confirmation. This page refreshes automatically every 3 seconds.</p>
+        <h2>Payment confirmed — activating your API Key...</h2>
+        <p style="color:#94a3b8;">Waiting for Stripe confirmation. This page refreshes automatically every 3 seconds.</p>
       </div></body></html>`,
       { headers: { "Content-Type": "text/html; charset=utf-8" } }
     );
   }
 
+  const quotaDesc =
+    keyRow.plan === "credits"
+      ? `${keyRow.monthly_limit.toLocaleString()} prepaid calls (never expires on 30-day cycle)`
+      : `${keyRow.monthly_limit.toLocaleString()} calls / 30 days`;
+
   const html = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-  <title>Your Pro API Key — ${escapeHtml(env.ORACLE_NAME || "ErrorTax Oracle")}</title>
+  <title>Your API Key — ${escapeHtml(env.ORACLE_NAME || "ErrorTax Oracle")}</title>
   <style>
     body{font-family:system-ui,sans-serif;background:#020617;color:#e2e8f0;margin:0;padding:32px 20px;}
     .card{max-width:720px;margin:0 auto;background:#0f172a;border:1px solid #1e293b;border-radius:12px;padding:24px;}
@@ -341,8 +422,8 @@ export async function renderCheckoutSuccessPage(env: Env, sessionId: string): Pr
     button{background:#2563eb;color:#fff;border:0;border-radius:8px;padding:10px 16px;font-weight:700;cursor:pointer;}
   </style></head>
   <body><div class="card">
-    <h1 style="margin-top:0;color:#fff;">⚡ Your Pro API Key is Ready</h1>
-    <p style="color:#94a3b8;">Plan: <strong>${escapeHtml(keyRow.plan)}</strong> (${keyRow.monthly_limit.toLocaleString()} calls / 30 days) · Save this key securely:</p>
+    <h1 style="margin-top:0;color:#fff;">⚡ Your ${keyRow.plan === "credits" ? "Credits" : "Pro"} API Key is Ready</h1>
+    <p style="color:#94a3b8;">Plan: <strong>${escapeHtml(keyRow.plan)}</strong> (${escapeHtml(quotaDesc)}) · Save this key securely:</p>
     <pre id="k">${escapeHtml(keyRow.api_key)}</pre>
     <button onclick="navigator.clipboard.writeText(document.getElementById('k').textContent)">Copy API Key</button>
     <h3 style="margin-top:22px;color:#fff;">MCP Configuration</h3>
@@ -360,8 +441,8 @@ export async function renderCheckoutSuccessPage(env: Env, sessionId: string): Pr
   return new Response(html, { headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" } });
 }
 
-export async function renderAdminDashboard(env: Env): Promise<Response> {
-  const [patchCnt, lifecycleRows, railRows, queueRows, logRows] = await Promise.all([
+export async function renderAdminDashboard(env: Env, issuedKey = ""): Promise<Response> {
+  const [patchCnt, lifecycleRows, railRows, queueRows, logRows, keyRows, x402Rows] = await Promise.all([
     env.DB.prepare("SELECT COUNT(*) as cnt FROM error_patches").first<{ cnt: number }>(),
     env.DB.prepare(
       "SELECT lifecycle, verified, COUNT(*) as cnt, COALESCE(SUM(hit_count), 0) as hits FROM error_patches GROUP BY lifecycle, verified"
@@ -379,7 +460,44 @@ export async function renderAdminDashboard(env: Env): Promise<Response> {
       note: string;
       created_at: number;
     }>(),
+    env.DB.prepare(
+      "SELECT api_key, owner_email, plan, monthly_limit, usage_count, active, created_at FROM api_keys ORDER BY created_at DESC LIMIT 20"
+    ).all<{
+      api_key: string;
+      owner_email: string;
+      plan: string;
+      monthly_limit: number;
+      usage_count: number;
+      active: number;
+      created_at: number;
+    }>(),
+    env.DB.prepare(
+      "SELECT payer, amount_atomic, network, tx_hash, created_at FROM x402_receipts ORDER BY created_at DESC LIMIT 15"
+    ).all<{ payer: string; amount_atomic: string; network: string; tx_hash: string; created_at: number }>(),
   ]);
+
+  const statusBadge = (ok: boolean, labelYes = "稼働中", labelNo = "未設定") =>
+    ok
+      ? `<span style="background:#dcfce7;color:#166534;padding:2px 8px;border-radius:999px;font-size:12px;font-weight:700;">${labelYes}</span>`
+      : `<span style="background:#fef3c7;color:#92400e;padding:2px 8px;border-radius:999px;font-size:12px;font-weight:700;">${labelNo}</span>`;
+
+  const stripeCheckoutReady = Boolean(env.STRIPE_SECRET_KEY || env.STRIPE_PAYMENT_LINK);
+  const stripeWebhookReady = Boolean(env.STRIPE_WEBHOOK_SECRET);
+  const apifyReady = Boolean((env.APIFY_ACTOR_URL || "").trim() && env.APIFY_PROXY_SECRET);
+  const x402Ready = Boolean((env.X402_PAY_TO_ADDRESS || "").trim());
+  const rapidReady = Boolean((env.RAPIDAPI_LISTING_URL || "").trim() && env.RAPIDAPI_PROXY_SECRET);
+
+  const railMap = new Map((railRows.results || []).map((r) => [r.rail, r]));
+  const pricePerCall = Number(env.PRICE_PER_CALL_USD || "0.03");
+  const activeProKeys = (keyRows.results || []).filter((k) => k.active === 1 && k.plan !== "credits").length;
+  const activeCreditKeys = (keyRows.results || []).filter((k) => k.active === 1 && k.plan === "credits").length;
+  const x402TotalUsdc = (x402Rows.results || []).reduce((acc, r) => acc + Number(r.amount_atomic || 0) / 1_000_000, 0);
+  const blocked402Calls = railMap.get("blocked_402")?.calls || 0;
+  const paidHits =
+    (railMap.get("rapidapi")?.hits || 0) +
+    (railMap.get("apify")?.hits || 0) +
+    (railMap.get("stripe_key")?.hits || 0) +
+    (railMap.get("x402")?.hits || 0);
 
   const lifecycleHtml = (lifecycleRows.results || [])
     .map(
@@ -392,6 +510,39 @@ export async function renderAdminDashboard(env: Env): Promise<Response> {
     .map(
       (r) => `<tr><td><strong>${escapeHtml(r.rail)}</strong></td><td>${r.calls}</td><td>${r.hits}</td><td>${r.saved.toLocaleString()}</td></tr>`
     )
+    .join("");
+
+  const keysHtml = (keyRows.results || [])
+    .map((k) => {
+      const masked = `${k.api_key.slice(0, 12)}…${k.api_key.slice(-4)}`;
+      return `<tr>
+        <td><code>${escapeHtml(masked)}</code><br><span style="color:#64748b;font-size:11px;">${escapeHtml(k.owner_email || "direct/manual")}</span></td>
+        <td><strong>${escapeHtml(k.plan)}</strong></td>
+        <td>${k.usage_count} / ${k.monthly_limit.toLocaleString()}</td>
+        <td>${statusBadge(k.active === 1, "有効", "停止")}</td>
+        <td>${formatJst(k.created_at)}</td>
+        <td>
+          <form method="POST" action="/admin/keys/toggle" style="margin:0;">
+            <input type="hidden" name="api_key" value="${escapeHtml(k.api_key)}">
+            <input type="hidden" name="active" value="${k.active === 1 ? "0" : "1"}">
+            <button type="submit" style="padding:4px 8px;font-size:11px;background:${k.active === 1 ? "#dc2626" : "#16a34a"};">${k.active === 1 ? "停止" : "再開"}</button>
+          </form>
+        </td>
+      </tr>`;
+    })
+    .join("");
+
+  const x402Html = (x402Rows.results || [])
+    .map((r) => {
+      const usdc = (Number(r.amount_atomic || 0) / 1_000_000).toFixed(4);
+      return `<tr>
+        <td><code>${escapeHtml(r.payer.slice(0, 18))}</code></td>
+        <td>\$${usdc} USDC</td>
+        <td>${escapeHtml(r.network)}</td>
+        <td><code>${escapeHtml(r.tx_hash ? r.tx_hash.slice(0, 16) + "…" : "-")}</code></td>
+        <td>${formatJst(r.created_at)}</td>
+      </tr>`;
+    })
     .join("");
 
   const queueHtml = (queueRows.results || [])
@@ -417,19 +568,53 @@ export async function renderAdminDashboard(env: Env): Promise<Response> {
   <style>
     body{font-family:system-ui,sans-serif;background:#f8fafc;color:#0f172a;margin:0;padding:20px;}
     .wrap{max-width:1100px;margin:0 auto;}
-    .card{background:#fff;border:1px solid #e2e8f0;border-radius:10px;padding:18px;margin-bottom:16px;}
+    .card{background:#fff;border:1px solid #e2e8f0;border-radius:10px;padding:18px;margin-bottom:16px;overflow-x:auto;}
+    .kpi{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:10px;margin-bottom:16px;}
+    .kpi .box{background:#fff;border:1px solid #e2e8f0;border-radius:10px;padding:14px;}
+    .kpi .num{font-size:22px;font-weight:800;color:#2563eb;}
     table{width:100%;border-collapse:collapse;font-size:13px;}
     th,td{text-align:left;padding:8px;border-bottom:1px solid #e2e8f0;}
+    input,select{padding:7px 10px;border:1px solid #cbd5e1;border-radius:6px;font-size:13px;}
     button,.btn{background:#2563eb;color:#fff;border:0;border-radius:6px;padding:8px 14px;font-weight:700;cursor:pointer;text-decoration:none;font-size:13px;}
   </style></head>
   <body><div class="wrap">
     <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;margin-bottom:16px;">
-      <h1 style="margin:0;font-size:21px;">ErrorTax Oracle 無人稼働モニター（パッチ総数: ${patchCnt?.cnt || 0}）</h1>
+      <h1 style="margin:0;font-size:21px;">ErrorTax Oracle 無人稼働＆収益モニター（パッチ総数: ${patchCnt?.cnt || 0}）</h1>
       <div style="display:flex;gap:8px;flex-wrap:wrap;">
         <a href="/" class="btn" style="background:#334155;">公開ページ</a>
+        <a href="/api/v1/catalog" class="btn" style="background:#475569;">Catalog JSON</a>
         <a href="/sitemap.xml" class="btn" style="background:#0f766e;">Sitemap</a>
         <form method="POST" action="/admin/harvest" style="margin:0;"><button type="submit">今すぐ無人採取＆淘汰を実行</button></form>
       </div>
+    </div>
+
+    ${
+      issuedKey
+        ? `<div class="card" style="background:#dcfce7;border-color:#16a34a;">
+             <strong style="color:#166534;">新しい API キーを発行しました（今すぐコピーしてください）：</strong><br>
+             <code style="font-size:15px;font-weight:700;">${escapeHtml(issuedKey)}</code>
+           </div>`
+        : ""
+    }
+
+    <div class="kpi">
+      <div class="box"><div style="font-size:12px;color:#64748b;">有効 Stripe キー</div><div class="num">Pro ${activeProKeys} / Pack ${activeCreditKeys}</div></div>
+      <div class="box"><div style="font-size:12px;color:#64748b;">x402 着金累計</div><div class="num">\$${x402TotalUsdc.toFixed(2)}</div></div>
+      <div class="box"><div style="font-size:12px;color:#64748b;">有料解決コール数</div><div class="num">${paidHits} 回</div><div style="font-size:11px;color:#64748b;">従量換算約 \$${(paidHits * pricePerCall).toFixed(2)}</div></div>
+      <div class="box"><div style="font-size:12px;color:#64748b;">402 課金壁到達</div><div class="num">${blocked402Calls} 回</div></div>
+    </div>
+
+    <div class="card">
+      <h2 style="margin-top:0;font-size:16px;">課金レール本番接続ステータス</h2>
+      <table>
+        <thead><tr><th>レール</th><th>用途・受取先</th><th>状態</th></tr></thead>
+        <tbody>
+          <tr><td><strong>Stripe Checkout（ゆうちょ直入金可）</strong></td><td>Pro月額 / 買い切りクレジットパック自動販売</td><td>${statusBadge(stripeCheckoutReady && stripeWebhookReady, "全自動稼働", stripeCheckoutReady ? "Webhook未設定" : "未設定")}</td></tr>
+          <tr><td><strong>Apify Store（Wise出金対応）</strong></td><td>AI開発者マーケット集客 (Pay-Per-Event)</td><td>${statusBadge(apifyReady, "接続済み", env.APIFY_PROXY_SECRET ? "Actor URL未記入" : "未設定")}</td></tr>
+          <tr><td><strong>x402（Base USDC 直決済）</strong></td><td>エージェントHTTP 402自律決済 (v1 &amp; v2)</td><td>${statusBadge(x402Ready, "稼働中", "ウォレット未設定")}</td></tr>
+          <tr><td><strong>RapidAPI Hub</strong></td><td>RESTカタログ検索窓口（PayPal経由）</td><td>${statusBadge(rapidReady, "接続済み", "シークレット/URL確認")}</td></tr>
+        </tbody>
+      </table>
     </div>
 
     <div class="card">
@@ -442,6 +627,24 @@ export async function renderAdminDashboard(env: Env): Promise<Response> {
       <h2 style="margin-top:0;font-size:16px;">課金レール別テレメトリ</h2>
       <table><thead><tr><th>課金レール</th><th>コール数</th><th>解決ヒット</th><th>節約トークン総数</th></tr></thead>
       <tbody>${railHtml || "<tr><td colspan='4'>まだアクセスはありません。</td></tr>"}</tbody></table>
+    </div>
+
+    <div class="card">
+      <h2 style="margin-top:0;font-size:16px;">API キー管理（Stripe自動発行・手動発行）</h2>
+      <form method="POST" action="/admin/keys/issue" style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:12px;">
+        <input name="owner_email" placeholder="顧客メモ/メール (任意)" style="flex:1;min-width:160px;">
+        <select name="plan"><option value="pro">Pro (30日更新)</option><option value="credits">Credits (買い切り)</option><option value="enterprise">Enterprise</option></select>
+        <input name="limit" type="number" value="50000" style="width:110px;">
+        <button type="submit">キー手動発行</button>
+      </form>
+      <table><thead><tr><th>APIキー / 顧客</th><th>プラン</th><th>利用数 / 上限</th><th>状態</th><th>発行日時</th><th>操作</th></tr></thead>
+      <tbody>${keysHtml || "<tr><td colspan='6'>発行済みキーはまだありません。</td></tr>"}</tbody></table>
+    </div>
+
+    <div class="card">
+      <h2 style="margin-top:0;font-size:16px;">x402 決済レシート（直近15件）</h2>
+      <table><thead><tr><th>支払元ウォレット</th><th>金額</th><th>ネットワーク</th><th>Tx Hash</th><th>日時(JST)</th></tr></thead>
+      <tbody>${x402Html || "<tr><td colspan='5'>x402決済はまだありません。</td></tr>"}</tbody></table>
     </div>
 
     <div class="card">

@@ -1,0 +1,87 @@
+{
+  "title": "Agentic Error-Tax Oracle Input",
+  "type": "object",
+  "schemaVersion": 1,
+  "properties": {
+    "action": {
+      "title": "Action Mode",
+      "type": "string",
+      "description": "Choose whether to resolve a runtime error, run a deterministic Japanese M2M tool, or list verified patches.",
+      "editor": "select",
+      "enum": ["resolve", "execute_tool", "list_patches"],
+      "enumTitles": [
+        "Resolve Runtime Error / Breaking Change (/v1/resolve)",
+        "Execute Deterministic Japanese M2M Tool (/v1/tools/execute)",
+        "Search Verified Patches (/v1/patches)"
+      ],
+      "default": "resolve"
+    },
+    "error_message": {
+      "title": "Error Message or Stack Trace",
+      "type": "string",
+      "description": "Raw error message or stack snippet (used in resolve mode).",
+      "editor": "textarea",
+      "prefill": "Route used params.id. params should be awaited before using its properties"
+    },
+    "ecosystem": {
+      "title": "Ecosystem",
+      "type": "string",
+      "description": "Optional ecosystem hint/filter.",
+      "editor": "select",
+      "enum": ["", "node", "python", "cloudflare", "jp-api", "web"],
+      "enumTitles": [
+        "Auto-detect",
+        "Node.js / TypeScript",
+        "Python",
+        "Cloudflare Workers / D1",
+        "Japanese APIs (PayPay / LINE / freee / kintone)",
+        "Web / Build Tools"
+      ],
+      "default": "node"
+    },
+    "package_name": {
+      "title": "Package or API Name",
+      "type": "string",
+      "description": "Target library or API (e.g. next, stripe, pydantic, paypay-opa, freee).",
+      "editor": "textfield",
+      "prefill": "next"
+    },
+    "package_version": {
+      "title": "Package Version",
+      "type": "string",
+      "description": "Optional semver string.",
+      "editor": "textfield"
+    },
+    "error_code": {
+      "title": "Error Code",
+      "type": "string",
+      "description": "Optional error code (e.g. SYNC_DYNAMIC_APIS).",
+      "editor": "textfield"
+    },
+    "tool": {
+      "title": "Deterministic JP M2M Tool",
+      "type": "string",
+      "description": "Tool name (used in execute_tool mode, or whenever tool is provided).",
+      "editor": "select",
+      "enum": [
+        "",
+        "jp_invoice_validate",
+        "jp_paypay_opa_sign",
+        "jp_line_signature_verify",
+        "jp_stripe_amount_normalize",
+        "jp_jgrants_query_build",
+        "jp_era_zengin_normalize"
+      ],
+      "default": ""
+    },
+    "params": {
+      "title": "Tool Parameters (JSON)",
+      "type": "object",
+      "description": "JSON parameter object for the selected JP M2M tool.",
+      "editor": "json",
+      "prefill": {
+        "invoice_number": "T7000012050002"
+      }
+    }
+  }
+}

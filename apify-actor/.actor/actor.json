@@ -2,7 +2,16 @@
   "actorSpecification": 1,
   "name": "agentic-error-tax-oracle",
   "title": "AI Coding Error Patch Oracle (Breaking Changes & JP API Fixes)",
-  "description": "Deterministic verified code fixes for Next.js, React 19, Cloudflare Workers, Stripe, Pydantic v2, FastAPI, LINE, Rakuten, PayPay, and jGrants errors. Built for AI agents to cut debugging token burn.",
-  "version": "1.0",
-  "dockerfile": "./Dockerfile"
+  "description": "Deterministic verified code fixes for Next.js, React 19, Cloudflare Workers, Stripe, Pydantic v2, FastAPI, LINE, Rakuten, PayPay, NTA Invoice, and jGrants errors. Built for AI agents with No-Cure-No-Pay billing.",
+  "version": "1.1",
+  "dockerfile": "../Dockerfile",
+  "readme": "../README.md",
+  "input": "./input_schema.json",
+  "output": "./output_schema.json",
+  "storages": {
+    "dataset": "./dataset_schema.json"
+  },
+  "environmentVariables": {
+    "ORACLE_URL": "https://agentic-error-tax-oracle.aros-k1ru4xel.workers.dev"
+  }
 }

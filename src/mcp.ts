@@ -4,6 +4,7 @@ import {
   buildQuotaChargeStatement,
   recordExplicitFeedback,
   resolveErrorCore,
+  settleX402Payment,
 } from "./resolver";
 import { executePromotedTool, PROMOTED_TOOL_CATALOG } from "./tools";
 import { Env } from "./types";
@@ -90,8 +91,8 @@ export async function handleMcpRpc(request: Request, env: Env, ctx?: ExecutionCo
       jsonrpc: "2.0",
       id: rpc.id ?? null,
       result: {
-        protocolVersion: "2024-11-05",
-        serverInfo: { name: "agentic-error-tax-oracle", version: "2.0.0" },
+        protocolVersion: "2025-11-25",
+        serverInfo: { name: "agentic-error-tax-oracle", version: "2.1.0" },
         capabilities: { tools: {} },
       },
     });
@@ -103,7 +104,7 @@ export async function handleMcpRpc(request: Request, env: Env, ctx?: ExecutionCo
       id: rpc.id ?? null,
       result: {
         protocolVersion: "2026-07-28",
-        serverInfo: { name: "agentic-error-tax-oracle", version: "2.0.0" },
+        serverInfo: { name: "agentic-error-tax-oracle", version: "2.1.0" },
         capabilities: { tools: {} },
         tools: toolDefinitions,
       },
@@ -149,8 +150,8 @@ export async function handleMcpRpc(request: Request, env: Env, ctx?: ExecutionCo
         .bind(`/mcp:${toolName || "unknown"}`, auth.callerHash, Math.floor(Date.now() / 1000))
         .run();
 
-      // MCPクライアントがHTTP 402でクラッシュせず、エージェントが課金URLを読み取れるようにJSON-RPC isErrorで返却
-      const payResp = buildPaymentRequiredResponse(env, auth.paymentError);
+      // MCPクライアントがHTTP 402でクラッシュせず、エージェントが課金URL・x402条件を読み取れるようにJSON-RPC isErrorで返却
+      const payResp = buildPaymentRequiredResponse(env, auth.paymentError, request.url);
       const payText = await payResp.text();
       return jsonResponse({
         jsonrpc: "2.0",
@@ -177,13 +178,31 @@ export async function handleMcpRpc(request: Request, env: Env, ctx?: ExecutionCo
         ctx
       );
 
-      return jsonResponse({
-        jsonrpc: "2.0",
-        id: rpc.id ?? null,
-        result: {
-          content: [{ type: "text", text: JSON.stringify(result, null, 2) }],
+      let settleHeaders: Record<string, string> = {};
+      if (auth.x402Pending && result.status === "resolved") {
+        const settle = await settleX402Payment(env, auth.x402Pending);
+        if (!settle.settled) {
+          const payResp = buildPaymentRequiredResponse(env, settle.reason || "x402 settlement failed", request.url);
+          return jsonResponse({
+            jsonrpc: "2.0",
+            id: rpc.id ?? null,
+            result: { isError: true, content: [{ type: "text", text: await payResp.text() }] },
+          });
+        }
+        settleHeaders = settle.headers;
+      }
+
+      return jsonResponse(
+        {
+          jsonrpc: "2.0",
+          id: rpc.id ?? null,
+          result: {
+            content: [{ type: "text", text: JSON.stringify(result, null, 2) }],
+          },
         },
-      });
+        200,
+        settleHeaders
+      );
     }
 
     if (toolName === "execute_jp_m2m_tool") {
@@ -195,14 +214,33 @@ export async function handleMcpRpc(request: Request, env: Env, ctx?: ExecutionCo
         },
         auth
       );
-      return jsonResponse({
-        jsonrpc: "2.0",
-        id: rpc.id ?? null,
-        result: {
-          isError: !execRes.ok,
-          content: [{ type: "text", text: JSON.stringify(execRes.body, null, 2) }],
+
+      let settleHeaders: Record<string, string> = {};
+      if (auth.x402Pending && execRes.ok) {
+        const settle = await settleX402Payment(env, auth.x402Pending);
+        if (!settle.settled) {
+          const payResp = buildPaymentRequiredResponse(env, settle.reason || "x402 settlement failed", request.url);
+          return jsonResponse({
+            jsonrpc: "2.0",
+            id: rpc.id ?? null,
+            result: { isError: true, content: [{ type: "text", text: await payResp.text() }] },
+          });
+        }
+        settleHeaders = settle.headers;
+      }
+
+      return jsonResponse(
+        {
+          jsonrpc: "2.0",
+          id: rpc.id ?? null,
+          result: {
+            isError: !execRes.ok,
+            content: [{ type: "text", text: JSON.stringify(execRes.body, null, 2) }],
+          },
         },
-      });
+        200,
+        settleHeaders
+      );
     }
 
     if (toolName === "list_breaking_changes") {
@@ -224,6 +262,21 @@ export async function handleMcpRpc(request: Request, env: Env, ctx?: ExecutionCo
       }
       sql += ` ORDER BY hit_count DESC LIMIT ${isPaid ? 20 : 5}`;
       const rows = await env.DB.prepare(sql).bind(...binds).all();
+      const patches = rows.results || [];
+
+      let settleHeaders: Record<string, string> = {};
+      if (auth.x402Pending && patches.length > 0) {
+        const settle = await settleX402Payment(env, auth.x402Pending);
+        if (!settle.settled) {
+          const payResp = buildPaymentRequiredResponse(env, settle.reason || "x402 settlement failed", request.url);
+          return jsonResponse({
+            jsonrpc: "2.0",
+            id: rpc.id ?? null,
+            result: { isError: true, content: [{ type: "text", text: await payResp.text() }] },
+          });
+        }
+        settleHeaders = settle.headers;
+      }
 
       const nowSec = Math.floor(Date.now() / 1000);
       const stmts: D1PreparedStatement[] = [
@@ -235,26 +288,30 @@ export async function handleMcpRpc(request: Request, env: Env, ctx?: ExecutionCo
       if (charge) stmts.push(charge);
       await env.DB.batch(stmts);
 
-      return jsonResponse({
-        jsonrpc: "2.0",
-        id: rpc.id ?? null,
-        result: {
-          content: [
-            {
-              type: "text",
-              text: JSON.stringify(
-                {
-                  billing_rail: auth.rail,
-                  ...(isPaid ? {} : { notice: "Free tier returns summaries only (max 5). Upgrade via X-API-Key/RapidAPI/x402 for full patch_code." }),
-                  patches: rows.results || [],
-                },
-                null,
-                2
-              ),
-            },
-          ],
+      return jsonResponse(
+        {
+          jsonrpc: "2.0",
+          id: rpc.id ?? null,
+          result: {
+            content: [
+              {
+                type: "text",
+                text: JSON.stringify(
+                  {
+                    billing_rail: auth.rail,
+                    ...(isPaid ? {} : { notice: "Free tier returns summaries only (max 5). Upgrade via X-API-Key/RapidAPI/x402 for full patch_code." }),
+                    patches,
+                  },
+                  null,
+                  2
+                ),
+              },
+            ],
+          },
         },
-      });
+        200,
+        settleHeaders
+      );
     }
   }
 

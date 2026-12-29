@@ -1,14 +1,16 @@
 {
   "name": "agentic-error-tax-oracle",
-  "version": "2.0.0",
+  "mcpName": "io.github.k1ru4xel-boop/agentic-error-tax-oracle",
+  "version": "2.1.0",
   "private": true,
-  "description": "Autonomous AI Token Arbitrage, JP M2M Execution Tools & Evolutionary Error Oracle (REST + MCP + FTS5 + pSEO + HTTP 402 + RapidAPI + Apify + Stripe)",
+  "description": "Autonomous AI Token Arbitrage, JP M2M Execution Tools & Evolutionary Error Oracle (REST + MCP + FTS5 + pSEO + Stripe + x402 v1/v2 + Apify + RapidAPI)",
   "bin": {
     "error-tax-oracle": "./bin/cli.mjs"
   },
   "scripts": {
     "setup": "node setup.mjs",
     "setup:auto": "node setup.mjs --auto",
+    "setup:rails": "node scripts/setup-rails.mjs",
     "upgrade": "node scripts/migrate-db.mjs && npm run typecheck && npx wrangler deploy",
     "verify:prod": "node scripts/verify-prod.mjs",
     "dev": "wrangler dev",

@@ -157,6 +157,7 @@ async function main() {
       amount_atomic TEXT NOT NULL,
       network TEXT NOT NULL,
       verified_via TEXT NOT NULL,
+      tx_hash TEXT DEFAULT '',
       created_at INTEGER NOT NULL
     );
     CREATE TABLE IF NOT EXISTS resolution_feedback (
@@ -209,6 +210,9 @@ async function main() {
       VALUES (new.id, new.package_name, new.error_code, new.error_pattern, new.keywords, new.root_cause, new.fix_summary);
     END;
   `);
+
+  const x402Cols = getColumns("x402_receipts");
+  addColumnIfMissing("x402_receipts", x402Cols, "tx_hash", "TEXT DEFAULT ''");
 
   console.log("[migrate] Migration completed cleanly!");
 }

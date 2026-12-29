@@ -1,0 +1,9 @@
+[
+  {
+    "oracle-resolution": {
+      "eventTitle": "Verified Resolution or Deterministic Tool Execution",
+      "eventDescription": "Charged ONLY when a verified fix patch is returned or a Japanese M2M tool succeeds (No-Cure-No-Pay).",
+      "eventPriceUsd": 0.03
+    }
+  }
+]

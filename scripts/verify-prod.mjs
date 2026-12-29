@@ -24,7 +24,22 @@ async function check(name, fn) {
 async function main() {
   console.log(`[verify-prod] Checking ${baseUrl} ...`);
 
-  for (const path of ["/", "/openapi.json", "/llms.txt", "/sitemap.xml", "/v1/stats", "/fixes/node/nextjs15-async-params"]) {
+  const paths = [
+    "/",
+    "/openapi.json",
+    "/llms.txt",
+    "/sitemap.xml",
+    "/v1/stats",
+    "/.well-known/mcp.json",
+    "/.well-known/mcp/server-card.json",
+    "/.well-known/mcp",
+    "/.well-known/glama.json",
+    "/.well-known/x402",
+    "/.well-known/agentic-commerce.json",
+    "/api/v1/catalog",
+    "/fixes/node/nextjs15-async-params",
+  ];
+  for (const path of paths) {
     await check(`GET ${path}`, async () => {
       const res = await fetch(`${baseUrl}${path}`);
       if (!res.ok) throw new Error(`HTTP ${res.status}`);

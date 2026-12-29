@@ -75,11 +75,11 @@ CREATE TABLE IF NOT EXISTS unknown_error_queue (
   last_seen_at INTEGER NOT NULL
 );
 
--- 3. 直接API課金キー管理（Stripe Webhook冪等性・月次自動リセット対応）
+-- 3. 直接API課金キー管理（Stripe Webhook冪等性・月次自動リセット・買い切りクレジットパック対応）
 CREATE TABLE IF NOT EXISTS api_keys (
   api_key TEXT PRIMARY KEY,
   owner_email TEXT DEFAULT '',
-  plan TEXT NOT NULL DEFAULT 'pro',  -- 'pro' | 'enterprise'
+  plan TEXT NOT NULL DEFAULT 'pro',  -- 'pro' | 'enterprise' | 'credits'
   monthly_limit INTEGER DEFAULT 50000,
   usage_count INTEGER DEFAULT 0,
   period_start INTEGER NOT NULL DEFAULT 0,
@@ -97,13 +97,14 @@ CREATE TABLE IF NOT EXISTS free_quota_usage (
   updated_at INTEGER NOT NULL
 );
 
--- 5. x402 支払いレシート（リプレイ攻撃防止）
+-- 5. x402 支払いレシート（リプレイ攻撃防止・Txハッシュ記録）
 CREATE TABLE IF NOT EXISTS x402_receipts (
   payment_hash TEXT PRIMARY KEY,
   payer TEXT DEFAULT '',
   amount_atomic TEXT NOT NULL,
   network TEXT NOT NULL,
   verified_via TEXT NOT NULL,        -- 'facilitator' | 'onchain_tx'
+  tx_hash TEXT DEFAULT '',
   created_at INTEGER NOT NULL
 );
 

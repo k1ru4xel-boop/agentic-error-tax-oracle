@@ -771,3 +771,327 @@ test("9. v1-to-v2 schema upgrade compatibility, implicit/explicit feedback, and 
     assert.equal(r.status, 200, `${p} must return 200`);
   }
 });
+
+test("10. x402 v2 headers (PAYMENT-REQUIRED / PAYMENT-SIGNATURE / PAYMENT-RESPONSE) & deferred No-Cure-No-Pay settlement", async () => {
+  setupMemoryCache();
+  const { env, sqlite } = createTestEnv({ FREE_DAILY_QUOTA: "0" });
+
+  // 10a. Unpaid 402 includes both x402 v1 accepts[] and x402 v2 PAYMENT-REQUIRED Base64 header
+  const challengeRes = await worker.fetch(
+    new Request("https://oracle.example.workers.dev/v1/resolve", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ ecosystem: "node", package_name: "next", error_message: "params should be awaited" }),
+    }),
+    env
+  );
+  assert.equal(challengeRes.status, 402);
+  const prHeader = challengeRes.headers.get("PAYMENT-REQUIRED");
+  assert.ok(prHeader, "402 must return PAYMENT-REQUIRED header for x402 v2");
+  const decodedPr = JSON.parse(Buffer.from(prHeader, "base64").toString("utf-8"));
+  assert.equal(decodedPr.x402Version, 2);
+  assert.equal(decodedPr.resource.url, "https://oracle.example.workers.dev/v1/resolve");
+  assert.equal(decodedPr.accepts[0].network, "eip155:8453");
+  assert.equal(decodedPr.accepts[0].amount, "30000");
+
+  // 10b. Anti-tampering: reject mismatched accepted.payTo before hitting facilitator
+  const badRecipientSig = Buffer.from(
+    JSON.stringify({
+      x402Version: 2,
+      accepted: { payTo: "0x9999999999999999999999999999999999999999", amount: "30000" },
+      payload: { signature: "0xabc" },
+    })
+  ).toString("base64");
+  const badRes = await worker.fetch(
+    new Request("https://oracle.example.workers.dev/v1/resolve", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "PAYMENT-SIGNATURE": badRecipientSig },
+      body: JSON.stringify({ ecosystem: "node", package_name: "next", error_message: "params should be awaited" }),
+    }),
+    env
+  );
+  assert.equal(badRes.status, 402);
+  const badJson = await badRes.json();
+  assert.match(badJson.payment_error, /mismatch/i);
+
+  // 10c. Cache MISS via PAYMENT-SIGNATURE validates (/verify) WITHOUT calling /settle (No-Cure-No-Pay)
+  let verifyCalls = 0;
+  let settleCalls = 0;
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (url) => {
+    const u = String(url);
+    if (u.endsWith("/verify")) {
+      verifyCalls++;
+      return new Response(JSON.stringify({ isValid: true, payer: "0xAgentWalletV2" }), { status: 200 });
+    }
+    if (u.endsWith("/settle")) {
+      settleCalls++;
+      return new Response(JSON.stringify({ success: true, payer: "0xAgentWalletV2", transaction: "0xdeadbeef1234" }), { status: 200 });
+    }
+    return originalFetch(url);
+  };
+
+  try {
+    const v2SigMiss = Buffer.from(
+      JSON.stringify({
+        x402Version: 2,
+        accepted: { payTo: env.X402_PAY_TO_ADDRESS, amount: "30000" },
+        payload: { nonce: "miss_nonce_1" },
+      })
+    ).toString("base64");
+
+    const missRes = await worker.fetch(
+      new Request("https://oracle.example.workers.dev/v1/resolve", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "PAYMENT-SIGNATURE": v2SigMiss },
+        body: JSON.stringify({ ecosystem: "node", package_name: "unseen_pkg", error_message: "brand new unseen v2 error" }),
+      }),
+      env
+    );
+    assert.equal(missRes.status, 200);
+    assert.equal(verifyCalls, 1);
+    assert.equal(settleCalls, 0, "No-Cure-No-Pay: cache miss MUST NOT settle x402 payment");
+    assert.equal(missRes.headers.get("PAYMENT-RESPONSE"), null);
+
+    // 10d. Verified HIT via PAYMENT-SIGNATURE triggers /settle, records tx_hash, and returns PAYMENT-RESPONSE
+    const v2SigHit = Buffer.from(
+      JSON.stringify({
+        x402Version: 2,
+        accepted: { payTo: env.X402_PAY_TO_ADDRESS, amount: "30000" },
+        payload: { nonce: "hit_nonce_1" },
+      })
+    ).toString("base64");
+
+    const hitRes = await worker.fetch(
+      new Request("https://oracle.example.workers.dev/v1/resolve", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "PAYMENT-SIGNATURE": v2SigHit },
+        body: JSON.stringify({
+          ecosystem: "node",
+          package_name: "next",
+          error_message: "Route used params.id. params should be awaited before using its properties",
+        }),
+      }),
+      env
+    );
+    assert.equal(hitRes.status, 200);
+    assert.equal(settleCalls, 1, "Verified cure must settle x402 payment");
+    const payRespHdr = hitRes.headers.get("PAYMENT-RESPONSE");
+    assert.ok(payRespHdr, "200 response must include PAYMENT-RESPONSE settlement receipt");
+    const payRespJson = JSON.parse(Buffer.from(payRespHdr, "base64").toString("utf-8"));
+    assert.equal(payRespJson.transaction, "0xdeadbeef1234");
+    assert.equal(payRespJson.network, "eip155:8453");
+    const receiptRow = sqlite.prepare("SELECT tx_hash, network FROM x402_receipts WHERE payer = '0xAgentWalletV2'").get();
+    assert.equal(receiptRow.tx_hash, "0xdeadbeef1234");
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("11. Stripe Credits Pack, Dynamic Checkout (JPY zero-decimal), Key Usage, Portal & Admin Console", async () => {
+  setupMemoryCache();
+  const { env, sqlite } = createTestEnv({
+    STRIPE_SECRET_KEY: "sk_test_mock123",
+    ADMIN_TOKEN: "adm_secret_123",
+  });
+
+  // 11a. Webhook with mode='payment' issues prepaid credits key (non-resetting)
+  const crPayload = JSON.stringify({
+    type: "checkout.session.completed",
+    data: {
+      object: {
+        id: "cs_credits_1",
+        mode: "payment",
+        customer: "cus_cr_1",
+        customer_details: { email: "credits@example.jp" },
+        metadata: { plan: "credits", calls: "500" },
+      },
+    },
+  });
+  const crHookRes = await worker.fetch(
+    new Request("https://oracle.example.workers.dev/webhook/stripe", {
+      method: "POST",
+      headers: { "stripe-signature": signStripe(crPayload, env.STRIPE_WEBHOOK_SECRET) },
+      body: crPayload,
+    }),
+    env
+  );
+  assert.equal(crHookRes.status, 200);
+  const crRow = sqlite.prepare("SELECT api_key, plan, monthly_limit FROM api_keys WHERE stripe_checkout_session_id = 'cs_credits_1'").get();
+  assert.ok(crRow.api_key.startsWith("eto_crd_"));
+  assert.equal(crRow.plan, "credits");
+  assert.equal(crRow.monthly_limit, 500);
+
+  // Set period_start 45 days ago & usage=499 -> credits plan MUST NOT auto-reset
+  sqlite.prepare("UPDATE api_keys SET period_start = ?, usage_count = 499 WHERE api_key = ?").run(
+    Math.floor(Date.now() / 1000) - 45 * 86400,
+    crRow.api_key
+  );
+  const usageRes = await worker.fetch(
+    new Request("https://oracle.example.workers.dev/v1/keys/usage", {
+      headers: { "X-API-Key": crRow.api_key },
+    }),
+    env
+  );
+  assert.equal(usageRes.status, 200);
+  const usageJson = await usageRes.json();
+  assert.equal(usageJson.plan, "credits");
+  assert.equal(usageJson.remaining, 1);
+  assert.equal(usageJson.resets_at, null);
+
+  // Consume final 1 credit, then next call must be 402
+  const crHit = await worker.fetch(
+    new Request("https://oracle.example.workers.dev/v1/tools/execute", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-API-Key": crRow.api_key },
+      body: JSON.stringify({ tool: "jp_invoice_validate", params: { invoice_number: "T7000012050002" } }),
+    }),
+    env
+  );
+  assert.equal(crHit.status, 200);
+  const crAfter = await worker.fetch(
+    new Request("https://oracle.example.workers.dev/v1/tools/execute", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-API-Key": crRow.api_key },
+      body: JSON.stringify({ tool: "jp_invoice_validate", params: { invoice_number: "T7000012050002" } }),
+    }),
+    env
+  );
+  assert.equal(crAfter.status, 402);
+
+  // 11b. Dynamic Stripe Checkout (JPY zero-decimal unit_amount) & Billing Portal
+  const originalFetch = globalThis.fetch;
+  let capturedCheckoutBody = "";
+  globalThis.fetch = async (url, init) => {
+    const u = String(url);
+    if (u === "https://api.stripe.com/v1/checkout/sessions") {
+      capturedCheckoutBody = String(init?.body || "");
+      return new Response(JSON.stringify({ id: "cs_dyn_1", url: "https://checkout.stripe.com/pay/cs_dyn_1" }), { status: 200 });
+    }
+    if (u === "https://api.stripe.com/v1/billing_portal/sessions") {
+      return new Response(JSON.stringify({ url: "https://billing.stripe.com/p/session/test" }), { status: 200 });
+    }
+    return originalFetch(url, init);
+  };
+  try {
+    const csRes = await worker.fetch(
+      new Request("https://oracle.example.workers.dev/v1/checkout/session", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ plan: "pro", currency: "jpy" }),
+      }),
+      env
+    );
+    assert.equal(csRes.status, 200);
+    const csJson = await csRes.json();
+    assert.equal(csJson.checkout_url, "https://checkout.stripe.com/pay/cs_dyn_1");
+    assert.ok(capturedCheckoutBody.includes("unit_amount%5D=2980"), "JPY must use zero-decimal unit_amount=2980");
+
+    const startRedirect = await worker.fetch(
+      new Request("https://oracle.example.workers.dev/v1/checkout/start?plan=credits&currency=jpy"),
+      env
+    );
+    assert.equal(startRedirect.status, 302);
+    assert.ok(capturedCheckoutBody.includes("unit_amount%5D=1500"), "JPY credits pack must use unit_amount=1500");
+
+    const portalRes = await worker.fetch(
+      new Request("https://oracle.example.workers.dev/v1/billing/portal", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ api_key: crRow.api_key }),
+      }),
+      env
+    );
+    assert.equal(portalRes.status, 200);
+    const portalJson = await portalRes.json();
+    assert.equal(portalJson.url, "https://billing.stripe.com/p/session/test");
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+
+  // 11c. Admin issue key & updated Admin Console HTML
+  const issueRes = await worker.fetch(
+    new Request("https://oracle.example.workers.dev/admin/keys/issue", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Admin-Token": "adm_secret_123" },
+      body: JSON.stringify({ owner_email: "vip@example.jp", plan: "credits", limit: 1000 }),
+    }),
+    env
+  );
+  assert.equal(issueRes.status, 200);
+  const issueJson = await issueRes.json();
+  assert.ok(issueJson.api_key.startsWith("eto_crd_"));
+
+  const adminHtmlRes = await worker.fetch(
+    new Request("https://oracle.example.workers.dev/admin", { headers: { "X-Admin-Token": "adm_secret_123" } }),
+    env
+  );
+  assert.equal(adminHtmlRes.status, 200);
+  const adminHtml = await adminHtmlRes.text();
+  assert.ok(adminHtml.includes("課金レール本番接続ステータス"));
+});
+
+test("12. MCP discovery manifests, x402 discovery, Apify Store auth & repo manifest validation", async () => {
+  setupMemoryCache();
+  const { env } = createTestEnv({ FREE_DAILY_QUOTA: "0" });
+
+  // 12a. Live discovery & catalog routes
+  const discoveryPaths = [
+    "/.well-known/mcp.json",
+    "/.well-known/mcp/server-card.json",
+    "/mcp/server-card",
+    "/.well-known/mcp",
+    "/.well-known/glama.json",
+    "/.well-known/x402",
+    "/.well-known/x402.json",
+    "/.well-known/agentic-commerce.json",
+    "/api/v1/catalog",
+    "/mcp",
+  ];
+  for (const p of discoveryPaths) {
+    const r = await worker.fetch(new Request(`https://oracle.example.workers.dev${p}`), env);
+    assert.equal(r.status, 200, `${p} must return 200`);
+  }
+
+  const cardJson = await (await worker.fetch(new Request("https://oracle.example.workers.dev/.well-known/mcp/server-card.json"), env)).json();
+  assert.equal(cardJson.transport.type, "streamable-http");
+  assert.equal(cardJson.protocolVersion, "2025-11-25");
+
+  const x402Doc = await (await worker.fetch(new Request("https://oracle.example.workers.dev/.well-known/x402"), env)).json();
+  assert.equal(x402Doc.x402Version, 2);
+  assert.equal(x402Doc.configured, true);
+  assert.equal(x402Doc.resources.length, 3);
+
+  // 12b. Apify Store secret auth header works seamlessly
+  const apifyRes = await worker.fetch(
+    new Request("https://oracle.example.workers.dev/v1/tools/execute", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Apify-Secret": env.APIFY_PROXY_SECRET, "X-Apify-Run-Id": "run_abc" },
+      body: JSON.stringify({ tool: "jp_invoice_validate", params: { invoice_number: "T7000012050002" } }),
+    }),
+    env
+  );
+  assert.equal(apifyRes.status, 200);
+  assert.equal(apifyRes.headers.get("X-Billing-Rail"), "apify");
+
+  // 12c. Repo MCP & Apify manifest JSON schema checks
+  const root = path.resolve(path.dirname(new URL(import.meta.url).pathname), "..");
+  const serverJson = JSON.parse(fs.readFileSync(path.join(root, "server.json"), "utf-8"));
+  assert.ok(serverJson.description.length <= 100, "Official MCP Registry enforces description <= 100 chars");
+  assert.equal(serverJson.remotes[0].type, "streamable-http");
+  const glamaJson = JSON.parse(fs.readFileSync(path.join(root, "glama.json"), "utf-8"));
+  assert.ok(Array.isArray(glamaJson.maintainers) && glamaJson.maintainers.length > 0);
+  const pkgJson = JSON.parse(fs.readFileSync(path.join(root, "package.json"), "utf-8"));
+  assert.equal(pkgJson.mcpName, serverJson.name);
+
+  for (const rel of [
+    "apify-actor/.actor/actor.json",
+    "apify-actor/.actor/input_schema.json",
+    "apify-actor/.actor/dataset_schema.json",
+    "apify-actor/.actor/output_schema.json",
+    "apify-actor/.actor/pay_per_event.json",
+  ]) {
+    const parsed = JSON.parse(fs.readFileSync(path.join(root, rel), "utf-8"));
+    assert.ok(parsed, `${rel} must parse cleanly`);
+  }
+});

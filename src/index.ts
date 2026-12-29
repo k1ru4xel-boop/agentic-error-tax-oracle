@@ -12,10 +12,12 @@ import {
   authenticateRequest,
   buildPaymentRequiredResponse,
   buildQuotaChargeStatement,
+  buildX402Requirements,
   recordExplicitFeedback,
   resolveErrorCore,
+  settleX402Payment,
 } from "./resolver";
-import { executePromotedTool } from "./tools";
+import { executePromotedTool, PROMOTED_TOOL_CATALOG } from "./tools";
 import { Env } from "./types";
 import {
   generateSecureKey,
@@ -24,6 +26,8 @@ import {
   timingSafeEqual,
   verifyStripeSignature,
 } from "./utils";
+
+const MONTH_SECONDS = 30 * 86400;
 
 function isAdmin(request: Request, env: Env): boolean {
   // Fail-closed: ADMIN_TOKEN 未設定時は管理画面を絶対公開しない
@@ -44,10 +48,130 @@ function isValidIngest(request: Request, env: Env): boolean {
   return timingSafeEqual(header, env.INGEST_SECRET);
 }
 
-async function sendApiKeyEmail(env: Env, toEmail: string, apiKey: string): Promise<void> {
+function discoveryJson(data: unknown, maxAge = 3600): Response {
+  return jsonResponse(data, 200, {
+    "X-Content-Type-Options": "nosniff",
+    "Cache-Control": `public, max-age=${maxAge}`,
+  });
+}
+
+function extractApiKeyFromRequest(request: Request): string {
+  const direct = request.headers.get("X-API-Key");
+  if (direct) return direct.trim();
+  const auth = request.headers.get("Authorization") || "";
+  if (auth.toLowerCase().startsWith("bearer ")) return auth.slice(7).trim();
+  return new URL(request.url).searchParams.get("api_key")?.trim() || "";
+}
+
+async function createStripeCheckoutSession(
+  env: Env,
+  opts: { plan?: string; currency?: string; email?: string }
+): Promise<{ ok: boolean; status: number; url?: string; id?: string; plan: string; currency: string; error?: string }> {
+  const plan = opts.plan === "credits" ? "credits" : "pro";
+  const currency = opts.currency === "jpy" ? "jpy" : "usd";
+  const baseUrl = (env.PUBLIC_BASE_URL || "").replace(/\/$/, "");
+
+  if (!env.STRIPE_SECRET_KEY) {
+    const fallbackUrl =
+      plan === "credits" ? env.STRIPE_CREDITS_PAYMENT_LINK || env.STRIPE_PAYMENT_LINK : env.STRIPE_PAYMENT_LINK;
+    if (fallbackUrl) {
+      return { ok: true, status: 200, url: fallbackUrl, plan, currency };
+    }
+    return {
+      ok: false,
+      status: 503,
+      plan,
+      currency,
+      error: "Stripe is not configured yet (set STRIPE_SECRET_KEY or STRIPE_PAYMENT_LINK).",
+    };
+  }
+
+  const form = new URLSearchParams();
+  form.set("success_url", `${baseUrl}/v1/checkout/success?session_id={CHECKOUT_SESSION_ID}`);
+  form.set("cancel_url", `${baseUrl}/#connect`);
+  if (opts.email) form.set("customer_email", opts.email);
+
+  const creditsCalls = Math.max(100, Number(env.STRIPE_CREDITS_CALLS || "500"));
+  if (plan === "credits") {
+    form.set("mode", "payment");
+    form.set("customer_creation", "always");
+    form.set("metadata[plan]", "credits");
+    form.set("metadata[calls]", String(creditsCalls));
+    if (env.STRIPE_CREDITS_PRICE_ID) {
+      form.set("line_items[0][price]", env.STRIPE_CREDITS_PRICE_ID);
+      form.set("line_items[0][quantity]", "1");
+    } else {
+      const unitAmount =
+        currency === "jpy"
+          ? String(Math.round(Number(env.STRIPE_CREDITS_PRICE_JPY || "1500")))
+          : String(Math.round(Number(env.STRIPE_CREDITS_PRICE_USD || "9") * 100));
+      form.set("line_items[0][price_data][currency]", currency);
+      form.set("line_items[0][price_data][unit_amount]", unitAmount);
+      form.set(
+        "line_items[0][price_data][product_data][name]",
+        `ErrorTax Oracle ${creditsCalls}-Call Credit Pack (No-Cure-No-Pay)`
+      );
+      form.set("line_items[0][quantity]", "1");
+    }
+  } else {
+    form.set("mode", "subscription");
+    form.set("metadata[plan]", "pro");
+    form.set("metadata[calls]", "50000");
+    if (env.STRIPE_PRO_PRICE_ID) {
+      form.set("line_items[0][price]", env.STRIPE_PRO_PRICE_ID);
+      form.set("line_items[0][quantity]", "1");
+    } else {
+      const unitAmount =
+        currency === "jpy"
+          ? String(Math.round(Number(env.STRIPE_PRO_PRICE_JPY || "2980")))
+          : String(Math.round(Number(env.STRIPE_PRO_PRICE_USD || "19") * 100));
+      form.set("line_items[0][price_data][currency]", currency);
+      form.set("line_items[0][price_data][unit_amount]", unitAmount);
+      form.set("line_items[0][price_data][recurring][interval]", "month");
+      form.set("line_items[0][price_data][product_data][name]", "ErrorTax Oracle Pro API Key (50,000 calls/mo)");
+      form.set("line_items[0][quantity]", "1");
+    }
+  }
+
+  try {
+    const res = await fetch("https://api.stripe.com/v1/checkout/sessions", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${env.STRIPE_SECRET_KEY}`,
+        "Content-Type": "application/x-www-form-urlencoded",
+      },
+      body: form.toString(),
+    });
+    const j = (await res.json()) as { id?: string; url?: string; error?: { message?: string } };
+    if (!res.ok || !j.url) {
+      return {
+        ok: false,
+        status: res.status || 502,
+        plan,
+        currency,
+        error: j.error?.message || "Failed to create Stripe Checkout Session",
+      };
+    }
+    return { ok: true, status: 200, url: j.url, id: j.id, plan, currency };
+  } catch {
+    return { ok: false, status: 502, plan, currency, error: "Stripe API unreachable" };
+  }
+}
+
+async function sendApiKeyEmail(
+  env: Env,
+  toEmail: string,
+  apiKey: string,
+  plan = "pro",
+  limit = 50000
+): Promise<void> {
   if (!env.RESEND_API_KEY || !toEmail) return;
   const baseUrl = (env.PUBLIC_BASE_URL || "").replace(/\/$/, "");
   const from = env.MAIL_FROM || "ErrorTax Oracle <noreply@errortax-oracle.local>";
+  const quotaLine =
+    plan === "credits"
+      ? `Prepaid Credits: ${limit.toLocaleString()} successful resolutions/tool calls (never expires on 30-day cycle)`
+      : `Monthly Quota: ${limit.toLocaleString()} resolutions / 30 days (auto-resets every cycle)`;
   try {
     await fetch("https://api.resend.com/emails", {
       method: "POST",
@@ -58,15 +182,16 @@ async function sendApiKeyEmail(env: Env, toEmail: string, apiKey: string): Promi
       body: JSON.stringify({
         from,
         to: [toEmail],
-        subject: `Your ${env.ORACLE_NAME || "ErrorTax Oracle"} Pro API Key`,
+        subject: `Your ${env.ORACLE_NAME || "ErrorTax Oracle"} ${plan === "credits" ? "Credits" : "Pro"} API Key`,
         text: [
-          `Thank you for subscribing to ${env.ORACLE_NAME || "ErrorTax Oracle"} Pro!`,
+          `Thank you for purchasing ${env.ORACLE_NAME || "ErrorTax Oracle"} (${plan})!`,
           ``,
           `Your API Key: ${apiKey}`,
-          `Monthly Quota: 50,000 resolutions / 30 days (auto-resets every cycle)`,
+          quotaLine,
           ``,
           `REST usage: header "X-API-Key: ${apiKey}" on POST ${baseUrl}/v1/resolve or ${baseUrl}/v1/tools/execute`,
           `MCP endpoint: ${baseUrl}/mcp (with header "X-API-Key: ${apiKey}")`,
+          `Check quota anytime: GET ${baseUrl}/v1/keys/usage (header "X-API-Key: ${apiKey}")`,
         ].join("\n"),
       }),
     });
@@ -90,25 +215,188 @@ export default {
           "Access-Control-Allow-Origin": "*",
           "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
           "Access-Control-Allow-Headers":
-            "Content-Type, Authorization, X-API-Key, X-RapidAPI-Proxy-Secret, X-RapidAPI-User, X-Apify-Secret, X-PAYMENT, X-Admin-Token, X-Ingest-Secret",
+            "Content-Type, Authorization, X-API-Key, X-RapidAPI-Proxy-Secret, X-RapidAPI-User, X-Apify-Secret, X-PAYMENT, PAYMENT-SIGNATURE, Payment-Authorization, X-Admin-Token, X-Ingest-Secret, Mcp-Session-Id",
+          "Access-Control-Expose-Headers":
+            "PAYMENT-REQUIRED, PAYMENT-RESPONSE, X-PAYMENT-RESPONSE, X-Billing-Rail, X-Free-Remaining, X-Payment-Required, X-Price-USD",
         },
       });
     }
 
-    // 1. Public Discovery + Programmatic SEO
+    // 1. Public Discovery + Programmatic SEO + Agent/MCP/x402 Manifests
     if (request.method === "GET" && path === "/") return renderLandingPage(env);
     if (request.method === "GET" && path === "/sitemap.xml") return renderSitemapXml(env);
     if (request.method === "GET" && path === "/openapi.json") return renderOpenApiSpec(env);
     if (request.method === "GET" && path === "/llms.txt") return renderLlmsTxt(env);
+
+    const base = (env.PUBLIC_BASE_URL || "").replace(/\/$/, "");
     if (request.method === "GET" && path === "/.well-known/mcp.json") {
-      const base = (env.PUBLIC_BASE_URL || "").replace(/\/$/, "");
-      return jsonResponse({
+      return discoveryJson({
+        $schema: "https://modelcontextprotocol.io/schemas/server-card/v1.0",
         name: "agentic-error-tax-oracle",
-        version: "2.0.0",
+        version: "2.1.0",
+        protocolVersion: "2025-11-25",
         endpoint: `${base}/mcp`,
-        transport: "json-rpc-2.0-http",
+        transport: "streamable-http",
+        serverInfo: {
+          name: env.ORACLE_NAME || "ErrorTax Oracle",
+          version: "2.1.0",
+          description: "Deterministic code fix patches and Japanese M2M execution tools (No-Cure-No-Pay).",
+          homepage: `${base}/`,
+        },
+        capabilities: { tools: true, resources: false, prompts: false },
         openapi: `${base}/openapi.json`,
         sitemap: `${base}/sitemap.xml`,
+      });
+    }
+
+    if (
+      request.method === "GET" &&
+      (path === "/.well-known/mcp/server-card.json" || path === "/mcp/server-card")
+    ) {
+      return discoveryJson({
+        $schema: "https://modelcontextprotocol.io/schemas/server-card/v1.0",
+        version: "1.0",
+        protocolVersion: "2025-11-25",
+        serverInfo: {
+          name: "io.github.k1ru4xel-boop/agentic-error-tax-oracle",
+          version: "2.1.0",
+          description: "Deterministic verified fix patches and Japanese M2M execution tools (No-Cure-No-Pay).",
+          homepage: `${base}/`,
+        },
+        transport: {
+          type: "streamable-http",
+          url: `${base}/mcp`,
+        },
+        capabilities: { tools: true, resources: false, prompts: false },
+        authentication: {
+          required: false,
+          free_daily_quota: Number(env.FREE_DAILY_QUOTA || "5"),
+          methods: ["x-api-key", "bearer", "x402", "rapidapi", "apify"],
+        },
+      });
+    }
+
+    if (request.method === "GET" && path === "/.well-known/mcp") {
+      return discoveryJson({
+        mcp_version: "2025-11-25",
+        endpoints: [
+          {
+            url: `${base}/mcp`,
+            transport: "streamable-http",
+            capabilities: ["tools"],
+            auth: {
+              type: "optional_api_key_or_x402",
+              header: "X-API-Key",
+              checkout_url: `${base}/v1/checkout/start`,
+            },
+          },
+        ],
+      });
+    }
+
+    if (request.method === "GET" && path === "/.well-known/glama.json") {
+      return discoveryJson({
+        $schema: "https://glama.ai/mcp/schemas/connector.json",
+        claim: "k1ru4xel-boop",
+        maintainers: ["k1ru4xel-boop"],
+        endpoint: `${base}/mcp`,
+      });
+    }
+
+    if (request.method === "GET" && (path === "/.well-known/x402" || path === "/.well-known/x402.json")) {
+      const nowIso = new Date().toISOString();
+      const x402Configured = Boolean((env.X402_PAY_TO_ADDRESS || "").trim());
+      const makeEntry = (endpointPath: string, desc: string, requiredFields: string[], properties: Record<string, unknown>) => {
+        const reqInfo = buildX402Requirements(env, `${base}${endpointPath}`);
+        return {
+          resource: `${base}${endpointPath}`,
+          priceUsd: `$${reqInfo.priceUsd}`,
+          accepts: x402Configured ? [reqInfo.v2Req] : [],
+          lastUpdated: nowIso,
+          extensions: {
+            bazaar: {
+              input: {
+                method: endpointPath === "/v1/patches" ? "GET" : "POST",
+                body: { schema: { type: "object", required: requiredFields, properties } },
+              },
+            },
+          },
+        };
+      };
+      return discoveryJson({
+        x402Version: 2,
+        configured: x402Configured,
+        facilitator: env.X402_FACILITATOR_URL || "https://x402.org/facilitator",
+        policy: "No-Cure-No-Pay: verified upfront via /verify, settled ONLY when cure or tool execution succeeds.",
+        resources: [
+          makeEntry("/v1/resolve", "Deterministic fix patch resolution", ["error_message"], {
+            error_message: { type: "string" },
+            ecosystem: { type: "string" },
+            package_name: { type: "string" },
+          }),
+          makeEntry("/v1/tools/execute", "Execute deterministic Japanese M2M tool", ["tool", "params"], {
+            tool: { type: "string", enum: PROMOTED_TOOL_CATALOG.map((t) => t.name) },
+            params: { type: "object" },
+          }),
+          makeEntry("/v1/patches", "Search full verified patches by package or ecosystem", [], {
+            package_name: { type: "string" },
+            ecosystem: { type: "string" },
+          }),
+        ],
+      });
+    }
+
+    if (request.method === "GET" && (path === "/.well-known/agentic-commerce.json" || path === "/api/v1/catalog")) {
+      const hasStripeDynamic = Boolean(env.STRIPE_SECRET_KEY);
+      const stripeProUrl = env.STRIPE_PAYMENT_LINK || (hasStripeDynamic ? `${base}/v1/checkout/start?plan=pro` : null);
+      const stripeCreditsUrl =
+        env.STRIPE_CREDITS_PAYMENT_LINK || (hasStripeDynamic ? `${base}/v1/checkout/start?plan=credits` : null);
+      const creditsCalls = Number(env.STRIPE_CREDITS_CALLS || "500");
+
+      return discoveryJson({
+        seller: {
+          name: env.ORACLE_NAME || "ErrorTax Oracle",
+          homepage: `${base}/`,
+          mcp_endpoint: `${base}/mcp`,
+          openapi: `${base}/openapi.json`,
+        },
+        billing_policy: "No-Cure-No-Pay (cache miss does NOT consume quota or settle x402 USDC)",
+        rails: {
+          free_sandbox: {
+            enabled: Number(env.FREE_DAILY_QUOTA || "5") > 0,
+            daily_hits: Number(env.FREE_DAILY_QUOTA || "5"),
+          },
+          stripe_pro: {
+            enabled: Boolean(stripeProUrl),
+            checkout_url: stripeProUrl,
+            price_usd: Number(env.STRIPE_PRO_PRICE_USD || "19"),
+            price_jpy: Number(env.STRIPE_PRO_PRICE_JPY || "2980"),
+            calls_per_month: 50000,
+          },
+          stripe_credits: {
+            enabled: Boolean(stripeCreditsUrl),
+            checkout_url: stripeCreditsUrl,
+            price_usd: Number(env.STRIPE_CREDITS_PRICE_USD || "9"),
+            price_jpy: Number(env.STRIPE_CREDITS_PRICE_JPY || "1500"),
+            included_calls: creditsCalls,
+          },
+          x402: {
+            enabled: Boolean((env.X402_PAY_TO_ADDRESS || "").trim()),
+            network: env.X402_NETWORK || "base",
+            pay_to: env.X402_PAY_TO_ADDRESS || null,
+            price_usd: Number(env.PRICE_PER_CALL_USD || "0.03"),
+            discovery: `${base}/.well-known/x402`,
+          },
+          apify_store: {
+            enabled: Boolean((env.APIFY_ACTOR_URL || "").trim()),
+            actor_url: env.APIFY_ACTOR_URL || null,
+            pricing_model: "Pay-Per-Event (oracle-resolution)",
+          },
+          rapidapi: {
+            enabled: Boolean((env.RAPIDAPI_LISTING_URL || "").trim()),
+            listing_url: env.RAPIDAPI_LISTING_URL || null,
+          },
+        },
       });
     }
 
@@ -120,12 +408,97 @@ export default {
       return new Response("Not Found", { status: 404 });
     }
 
+    // 2. Stripe Checkout / Billing Portal / Key Usage Self-Service
+    if (request.method === "GET" && path === "/v1/checkout/start") {
+      const plan = url.searchParams.get("plan") || "pro";
+      const currency = url.searchParams.get("currency") || "usd";
+      const email = url.searchParams.get("email") || undefined;
+      const res = await createStripeCheckoutSession(env, { plan, currency, email });
+      if (res.ok && res.url) {
+        return Response.redirect(res.url, 302);
+      }
+      return jsonResponse({ error: res.error || "Checkout unavailable" }, res.status);
+    }
+
+    if (request.method === "POST" && path === "/v1/checkout/session") {
+      const body = (await request.json().catch(() => ({}))) as { plan?: string; currency?: string; email?: string };
+      const res = await createStripeCheckoutSession(env, body || {});
+      if (!res.ok) return jsonResponse({ error: res.error }, res.status);
+      return jsonResponse({
+        checkout_url: res.url,
+        session_id: res.id || null,
+        plan: res.plan,
+        currency: res.currency,
+      });
+    }
+
     // Stripe Checkout 完了直後のAPIキー即時表示画面
     if (request.method === "GET" && path === "/v1/checkout/success") {
       return renderCheckoutSuccessPage(env, url.searchParams.get("session_id") || "");
     }
 
-    // 2. Public Telemetry Stats
+    if (request.method === "GET" && path === "/v1/keys/usage") {
+      const apiKey = extractApiKeyFromRequest(request);
+      if (!apiKey) return jsonResponse({ error: "Missing X-API-Key or Bearer token" }, 401);
+      const row = await env.DB.prepare(
+        "SELECT plan, monthly_limit, usage_count, period_start, stripe_customer_id, active FROM api_keys WHERE api_key = ?"
+      )
+        .bind(apiKey)
+        .first<{
+          plan: string;
+          monthly_limit: number;
+          usage_count: number;
+          period_start: number;
+          stripe_customer_id: string;
+          active: number;
+        }>();
+      if (!row) return jsonResponse({ error: "Invalid API key" }, 401);
+      const remaining = Math.max(0, Number(row.monthly_limit || 0) - Number(row.usage_count || 0));
+      const resetsAt = row.plan === "credits" ? null : (row.period_start || 0) + MONTH_SECONDS;
+      return jsonResponse({
+        active: row.active === 1,
+        plan: row.plan,
+        monthly_limit: row.monthly_limit,
+        usage_count: row.usage_count,
+        remaining,
+        period_start: row.period_start,
+        resets_at: resetsAt,
+        has_billing_portal: Boolean(env.STRIPE_SECRET_KEY && row.stripe_customer_id),
+      });
+    }
+
+    if (request.method === "POST" && path === "/v1/billing/portal") {
+      if (!env.STRIPE_SECRET_KEY) return jsonResponse({ error: "STRIPE_SECRET_KEY not configured" }, 503);
+      const body = (await request.json().catch(() => ({}))) as { api_key?: string };
+      const apiKey = extractApiKeyFromRequest(request) || String(body?.api_key || "").trim();
+      if (!apiKey) return jsonResponse({ error: "API key required" }, 401);
+      const row = await env.DB.prepare(
+        "SELECT stripe_customer_id FROM api_keys WHERE api_key = ? LIMIT 1"
+      )
+        .bind(apiKey)
+        .first<{ stripe_customer_id: string }>();
+      if (!row || !row.stripe_customer_id) {
+        return jsonResponse({ error: "No Stripe customer record associated with this key" }, 404);
+      }
+      const form = new URLSearchParams();
+      form.set("customer", row.stripe_customer_id);
+      form.set("return_url", `${base}/#connect`);
+      const pRes = await fetch("https://api.stripe.com/v1/billing_portal/sessions", {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${env.STRIPE_SECRET_KEY}`,
+          "Content-Type": "application/x-www-form-urlencoded",
+        },
+        body: form.toString(),
+      });
+      const pJson = (await pRes.json()) as { url?: string; error?: { message?: string } };
+      if (!pRes.ok || !pJson.url) {
+        return jsonResponse({ error: pJson.error?.message || "Failed to create portal session" }, pRes.status || 502);
+      }
+      return jsonResponse({ url: pJson.url });
+    }
+
+    // 3. Public Telemetry Stats
     if (request.method === "GET" && path === "/v1/stats") {
       const [p, b] = await Promise.all([
         env.DB.prepare(
@@ -142,7 +515,7 @@ export default {
       return jsonResponse({ ...p, ...b });
     }
 
-    // 3. Core Monetized Endpoint: POST /v1/resolve (No-Cure-No-Pay)
+    // 4. Core Monetized Endpoint: POST /v1/resolve (No-Cure-No-Pay)
     if (request.method === "POST" && path === "/v1/resolve") {
       const auth = await authenticateRequest(request, env);
       if (!auth.allowed) {
@@ -151,7 +524,7 @@ export default {
         )
           .bind(auth.callerHash, Math.floor(Date.now() / 1000))
           .run();
-        return buildPaymentRequiredResponse(env, auth.paymentError);
+        return buildPaymentRequiredResponse(env, auth.paymentError, request.url);
       }
 
       const body = (await request.json().catch(() => null)) as Record<string, unknown> | null;
@@ -173,6 +546,15 @@ export default {
         ctx
       );
 
+      let settleHeaders: Record<string, string> = {};
+      if (auth.x402Pending && result.status === "resolved") {
+        const settle = await settleX402Payment(env, auth.x402Pending);
+        if (!settle.settled) {
+          return buildPaymentRequiredResponse(env, settle.reason || "x402 settlement failed", request.url);
+        }
+        settleHeaders = settle.headers;
+      }
+
       const chargedFree = result.status === "resolved";
       const remainingAfter =
         auth.remainingFree !== undefined
@@ -182,10 +564,11 @@ export default {
       return jsonResponse(result, 200, {
         "X-Billing-Rail": auth.rail,
         ...(remainingAfter !== undefined ? { "X-Free-Remaining": String(remainingAfter) } : {}),
+        ...settleHeaders,
       });
     }
 
-    // 4. Promoted Deterministic Japanese M2M Execution Tools: POST /v1/tools/execute
+    // 5. Promoted Deterministic Japanese M2M Execution Tools: POST /v1/tools/execute
     if (request.method === "POST" && path === "/v1/tools/execute") {
       const auth = await authenticateRequest(request, env);
       if (!auth.allowed) {
@@ -194,7 +577,7 @@ export default {
         )
           .bind(auth.callerHash, Math.floor(Date.now() / 1000))
           .run();
-        return buildPaymentRequiredResponse(env, auth.paymentError);
+        return buildPaymentRequiredResponse(env, auth.paymentError, request.url);
       }
 
       const body = (await request.json().catch(() => null)) as Record<string, unknown> | null;
@@ -211,6 +594,15 @@ export default {
         auth
       );
 
+      let settleHeaders: Record<string, string> = {};
+      if (auth.x402Pending && execRes.ok) {
+        const settle = await settleX402Payment(env, auth.x402Pending);
+        if (!settle.settled) {
+          return buildPaymentRequiredResponse(env, settle.reason || "x402 settlement failed", request.url);
+        }
+        settleHeaders = settle.headers;
+      }
+
       const remainingAfter =
         auth.remainingFree !== undefined
           ? Math.max(0, auth.remainingFree - (execRes.ok ? 1 : 0))
@@ -219,10 +611,11 @@ export default {
       return jsonResponse(execRes.body, execRes.status, {
         "X-Billing-Rail": auth.rail,
         ...(remainingAfter !== undefined ? { "X-Free-Remaining": String(remainingAfter) } : {}),
+        ...settleHeaders,
       });
     }
 
-    // 5. Explicit Resolution Feedback Endpoint
+    // 6. Explicit Resolution Feedback Endpoint
     if (request.method === "POST" && path === "/v1/feedback") {
       const body = (await request.json().catch(() => null)) as {
         resolution_id?: string;
@@ -235,7 +628,7 @@ export default {
       return jsonResponse(res);
     }
 
-    // 6. Verified Patch Search Endpoint (有料レールのみ完全パッチ返却・無料はサマリのみ)
+    // 7. Verified Patch Search Endpoint (有料レールのみ完全パッチ返却・無料はサマリのみ)
     if (request.method === "GET" && path === "/v1/patches") {
       const auth = await authenticateRequest(request, env);
       if (!auth.allowed) {
@@ -244,7 +637,7 @@ export default {
         )
           .bind(auth.callerHash, Math.floor(Date.now() / 1000))
           .run();
-        return buildPaymentRequiredResponse(env, auth.paymentError);
+        return buildPaymentRequiredResponse(env, auth.paymentError, request.url);
       }
 
       const pkg = (url.searchParams.get("package_name") || "").toLowerCase();
@@ -266,6 +659,16 @@ export default {
       }
       sql += ` ORDER BY hit_count DESC LIMIT ${isPaid ? 30 : 5}`;
       const rows = await env.DB.prepare(sql).bind(...binds).all();
+      const patches = rows.results || [];
+
+      let settleHeaders: Record<string, string> = {};
+      if (auth.x402Pending && patches.length > 0) {
+        const settle = await settleX402Payment(env, auth.x402Pending);
+        if (!settle.settled) {
+          return buildPaymentRequiredResponse(env, settle.reason || "x402 settlement failed", request.url);
+        }
+        settleHeaders = settle.headers;
+      }
 
       const nowSec = Math.floor(Date.now() / 1000);
       const stmts: D1PreparedStatement[] = [
@@ -277,19 +680,35 @@ export default {
       if (chargeStmt) stmts.push(chargeStmt);
       await env.DB.batch(stmts);
 
-      return jsonResponse({
-        billing_rail: auth.rail,
-        ...(isPaid ? {} : { notice: "Free tier returns patch summaries only (max 5). Upgrade for full patch_code." }),
-        patches: rows.results || [],
-      });
+      return jsonResponse(
+        {
+          billing_rail: auth.rail,
+          ...(isPaid ? {} : { notice: "Free tier returns patch summaries only (max 5). Upgrade for full patch_code." }),
+          patches,
+        },
+        200,
+        {
+          "X-Billing-Rail": auth.rail,
+          ...settleHeaders,
+        }
+      );
     }
 
-    // 7. Native AI Agent Endpoint: POST /mcp (Model Context Protocol JSON-RPC 2.0)
+    // 8. Native AI Agent Endpoint: POST /mcp & GET /mcp discovery
+    if (request.method === "GET" && path === "/mcp") {
+      return discoveryJson({
+        name: "agentic-error-tax-oracle",
+        version: "2.1.0",
+        transport: "streamable-http",
+        usage: "Send JSON-RPC 2.0 POST requests (initialize, tools/list, tools/call, server/discover) to this endpoint.",
+        server_card: `${base}/.well-known/mcp/server-card.json`,
+      });
+    }
     if (request.method === "POST" && path === "/mcp") {
       return handleMcpRpc(request, env, ctx);
     }
 
-    // 8. GitHub Actions Autonomous Deep-Harvester Bridge (Signed Internal API)
+    // 9. GitHub Actions Autonomous Deep-Harvester Bridge (Signed Internal API)
     if (request.method === "GET" && path === "/v1/internal/queue") {
       if (!isValidIngest(request, env)) return jsonResponse({ error: "Unauthorized" }, 401);
       const nowSec = Math.floor(Date.now() / 1000);
@@ -379,7 +798,7 @@ export default {
       return jsonResponse({ ok: true, inserted, resolvedQueue, evolution: evo });
     }
 
-    // 9. Stripe Direct Billing Webhook (冪等キー発行＋メール送信＋更新リセット＋解約停止)
+    // 10. Stripe Direct Billing Webhook (冪等キー発行＋クレジットパック対応＋メール送信＋更新リセット＋解約停止)
     if (request.method === "POST" && path === "/webhook/stripe") {
       if (!env.STRIPE_WEBHOOK_SECRET) return jsonResponse({ error: "Not configured" }, 503);
       const raw = await request.text();
@@ -393,18 +812,25 @@ export default {
         const o = ev.data.object;
         const sessionId = String(o.id || "");
         const details = (o.customer_details || {}) as Record<string, string>;
+        const meta = (o.metadata || {}) as Record<string, string>;
         const email = details.email || String(o.customer_email || "");
-        const newKey = generateSecureKey("eto_pro_");
+        const isCredits = o.mode === "payment" || meta.plan === "credits";
+        const plan = isCredits ? "credits" : meta.plan || "pro";
+        const defaultLimit = isCredits ? Number(env.STRIPE_CREDITS_CALLS || "500") : 50000;
+        const limit = Math.max(10, Number(meta.calls || defaultLimit));
+        const newKey = generateSecureKey(isCredits ? "eto_crd_" : "eto_pro_");
 
         const ins = await env.DB.prepare(
           `INSERT OR IGNORE INTO api_keys (
             api_key, owner_email, plan, monthly_limit, usage_count, period_start,
             stripe_customer_id, stripe_subscription_id, stripe_checkout_session_id, active, created_at
-          ) VALUES (?, ?, 'pro', 50000, 0, ?, ?, ?, ?, 1, ?)`
+          ) VALUES (?, ?, ?, ?, 0, ?, ?, ?, ?, 1, ?)`
         )
           .bind(
             newKey,
             email,
+            plan,
+            limit,
             nowSec,
             String(o.customer || ""),
             String(o.subscription || ""),
@@ -414,7 +840,7 @@ export default {
           .run();
 
         if (ins.meta?.changes && ins.meta.changes > 0 && email) {
-          const emailJob = sendApiKeyEmail(env, email, newKey);
+          const emailJob = sendApiKeyEmail(env, email, newKey, plan, limit);
           if (ctx) ctx.waitUntil(emailJob);
           else await emailJob;
         }
@@ -438,7 +864,7 @@ export default {
       return jsonResponse({ received: true });
     }
 
-    // 10. Admin Monitor (Fail-Closed)
+    // 11. Admin Monitor & Key Console (Fail-Closed)
     if (path === "/admin/login" && request.method === "POST") {
       if (!env.ADMIN_TOKEN) return new Response("ADMIN_TOKEN not configured", { status: 503 });
       const fd = await request.formData();
@@ -480,7 +906,48 @@ export default {
         if (request.method === "POST") return Response.redirect(`${url.origin}/admin`, 302);
         return jsonResponse({ ok: true, stats });
       }
-      return renderAdminDashboard(env);
+
+      if (path === "/admin/keys/issue" && request.method === "POST") {
+        const ct = request.headers.get("Content-Type") || "";
+        let email = "";
+        let plan = "pro";
+        let limit = 50000;
+        if (ct.includes("application/json")) {
+          const b = (await request.json().catch(() => ({}))) as { owner_email?: string; plan?: string; limit?: number };
+          email = String(b.owner_email || "").trim();
+          plan = b.plan === "credits" ? "credits" : b.plan === "enterprise" ? "enterprise" : "pro";
+          limit = Math.max(10, Number(b.limit || (plan === "credits" ? 500 : 50000)));
+        } else {
+          const fd = await request.formData();
+          email = String(fd.get("owner_email") || "").trim();
+          const rawPlan = String(fd.get("plan") || "pro");
+          plan = rawPlan === "credits" ? "credits" : rawPlan === "enterprise" ? "enterprise" : "pro";
+          limit = Math.max(10, Number(fd.get("limit") || (plan === "credits" ? 500 : 50000)));
+        }
+        const nowSec = Math.floor(Date.now() / 1000);
+        const newKey = generateSecureKey(plan === "credits" ? "eto_crd_" : "eto_pro_");
+        await env.DB.prepare(
+          "INSERT INTO api_keys (api_key, owner_email, plan, monthly_limit, usage_count, period_start, active, created_at) VALUES (?, ?, ?, ?, 0, ?, 1, ?)"
+        )
+          .bind(newKey, email, plan, limit, nowSec, nowSec)
+          .run();
+        if (ct.includes("application/json")) {
+          return jsonResponse({ ok: true, api_key: newKey, plan, monthly_limit: limit });
+        }
+        return Response.redirect(`${url.origin}/admin?issued=${encodeURIComponent(newKey)}`, 302);
+      }
+
+      if (path === "/admin/keys/toggle" && request.method === "POST") {
+        const fd = await request.formData();
+        const key = String(fd.get("api_key") || "").trim();
+        const nextActive = String(fd.get("active") || "0") === "1" ? 1 : 0;
+        if (key) {
+          await env.DB.prepare("UPDATE api_keys SET active = ? WHERE api_key = ?").bind(nextActive, key).run();
+        }
+        return Response.redirect(`${url.origin}/admin`, 302);
+      }
+
+      return renderAdminDashboard(env, url.searchParams.get("issued") || "");
     }
 
     return new Response("Not Found", { status: 404 });

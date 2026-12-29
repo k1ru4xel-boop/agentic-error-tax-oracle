@@ -7,6 +7,14 @@ export interface Env {
   RAPIDAPI_LISTING_URL?: string;
   APIFY_ACTOR_URL?: string;
   STRIPE_PAYMENT_LINK?: string;
+  STRIPE_CREDITS_PAYMENT_LINK?: string;
+  STRIPE_PRO_PRICE_ID?: string;
+  STRIPE_CREDITS_PRICE_ID?: string;
+  STRIPE_PRO_PRICE_JPY?: string;
+  STRIPE_PRO_PRICE_USD?: string;
+  STRIPE_CREDITS_PRICE_JPY?: string;
+  STRIPE_CREDITS_PRICE_USD?: string;
+  STRIPE_CREDITS_CALLS?: string;
   X402_PAY_TO_ADDRESS?: string;
   X402_NETWORK?: string;
   X402_FACILITATOR_URL?: string;
@@ -19,7 +27,7 @@ export interface Env {
   GEMINI_API_KEY?: string;         // 任意：無料枠LLMで未知エラー・Issueから最小パッチ自動抽出
   GITHUB_TOKEN?: string;           // 任意：GitHub API上限を60/h -> 5000/hへ拡張
   STRIPE_WEBHOOK_SECRET?: string;  // 任意：直接Stripe課金時のAPIキー自動発行用
-  STRIPE_SECRET_KEY?: string;      // 任意：Checkout完了画面での即時APIキー照会フォールバック用
+  STRIPE_SECRET_KEY?: string;      // 任意：Checkoutセッション作成＆完了画面での即時APIキー照会用
   RESEND_API_KEY?: string;         // 任意：Stripe決済完了時に購入者へAPIキーを自動メール送信
   MAIL_FROM?: string;              // 任意：送信元メールアドレス (例: Oracle <noreply@yourdomain.com>)
 }
