@@ -12,20 +12,30 @@ if (!baseUrl) {
 }
 
 async function check(name, fn) {
-  try {
-    await fn();
-    console.log(`✅ PASS: ${name}`);
-  } catch (err) {
-    console.error(`❌ FAIL: ${name} -> ${err.message}`);
-    process.exitCode = 1;
+  let lastErr;
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    try {
+      await fn();
+      console.log(`✅ PASS: ${name}`);
+      return;
+    } catch (err) {
+      lastErr = err;
+      if (attempt < 3) {
+        await new Promise((r) => setTimeout(r, 2000 * attempt));
+      }
+    }
   }
+  console.error(`❌ FAIL: ${name} -> ${lastErr?.message}`);
+  process.exitCode = 1;
 }
 
 async function main() {
   console.log(`[verify-prod] Checking ${baseUrl} ...`);
+  await new Promise((r) => setTimeout(r, 4000));
 
   const paths = [
     "/",
+    "/robots.txt",
     "/openapi.json",
     "/llms.txt",
     "/sitemap.xml",

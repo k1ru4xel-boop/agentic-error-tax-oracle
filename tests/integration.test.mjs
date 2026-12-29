@@ -1037,6 +1037,7 @@ test("12. MCP discovery manifests, x402 discovery, Apify Store auth & repo manif
 
   // 12a. Live discovery & catalog routes
   const discoveryPaths = [
+    "/robots.txt",
     "/.well-known/mcp.json",
     "/.well-known/mcp/server-card.json",
     "/mcp/server-card",
@@ -1052,6 +1053,10 @@ test("12. MCP discovery manifests, x402 discovery, Apify Store auth & repo manif
     const r = await worker.fetch(new Request(`https://oracle.example.workers.dev${p}`), env);
     assert.equal(r.status, 200, `${p} must return 200`);
   }
+
+  const robotsTxt = await (await worker.fetch(new Request("https://oracle.example.workers.dev/robots.txt"), env)).text();
+  assert.ok(robotsTxt.includes("Sitemap: https://oracle.example.workers.dev/sitemap.xml"));
+  assert.ok(robotsTxt.includes("Disallow: /admin"));
 
   const cardJson = await (await worker.fetch(new Request("https://oracle.example.workers.dev/.well-known/mcp/server-card.json"), env)).json();
   assert.equal(cardJson.transport.type, "streamable-http");

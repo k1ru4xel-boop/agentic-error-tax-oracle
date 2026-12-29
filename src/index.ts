@@ -224,6 +224,25 @@ export default {
 
     // 1. Public Discovery + Programmatic SEO + Agent/MCP/x402 Manifests
     if (request.method === "GET" && path === "/") return renderLandingPage(env);
+    if (request.method === "GET" && path === "/robots.txt") {
+      const baseRobots = (env.PUBLIC_BASE_URL || url.origin || "").replace(/\/$/, "");
+      return new Response(
+        [
+          "User-agent: *",
+          "Allow: /",
+          "Disallow: /admin",
+          "Disallow: /v1/internal/",
+          "",
+          `Sitemap: ${baseRobots}/sitemap.xml`,
+        ].join("\n"),
+        {
+          headers: {
+            "Content-Type": "text/plain; charset=utf-8",
+            "Cache-Control": "public, max-age=3600",
+          },
+        }
+      );
+    }
     if (request.method === "GET" && path === "/sitemap.xml") return renderSitemapXml(env);
     if (request.method === "GET" && path === "/openapi.json") return renderOpenApiSpec(env);
     if (request.method === "GET" && path === "/llms.txt") return renderLlmsTxt(env);

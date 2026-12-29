@@ -35,7 +35,8 @@ async function geminiExtract(prompt) {
     console.warn("[gemini] GEMINI_API_KEY is not set; skipping AI synthesis.");
     return null;
   }
-  const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${encodeURIComponent(GEMINI_API_KEY)}`;
+  const model = process.env.GEMINI_MODEL || "gemini-3.5-flash-lite";
+  const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(GEMINI_API_KEY)}`;
   const res = await fetch(endpoint, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -53,7 +54,8 @@ async function geminiExtract(prompt) {
   const txt = data?.candidates?.[0]?.content?.parts?.[0]?.text;
   if (!txt) return null;
   try {
-    return JSON.parse(txt);
+    const cleaned = txt.trim().replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/i, "");
+    return JSON.parse(cleaned);
   } catch {
     return null;
   }
