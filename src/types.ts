@@ -30,6 +30,10 @@ export interface Env {
   STRIPE_SECRET_KEY?: string;      // 任意：Checkoutセッション作成＆完了画面での即時APIキー照会用
   RESEND_API_KEY?: string;         // 任意：Stripe決済完了時に購入者へAPIキーを自動メール送信
   MAIL_FROM?: string;              // 任意：送信元メールアドレス (例: Oracle <noreply@yourdomain.com>)
+  TOKUSHOHO_SELLER?: string;       // 任意：特定商取引法表記の販売業者/責任者名
+  TOKUSHOHO_ADDRESS?: string;      // 任意：特定商取引法表記の所在地
+  TOKUSHOHO_PHONE?: string;        // 任意：特定商取引法表記の電話番号
+  TOKUSHOHO_EMAIL?: string;        // 任意：特定商取引法表記の問い合わせメールアドレス
 }
 
 export interface ErrorPatchRow {

@@ -91,7 +91,9 @@ export async function renderLandingPage(env: Env): Promise<Response> {
       <a href="/.well-known/x402">x402</a> ·
       <a href="/api/v1/catalog">Pricing API</a> ·
       <a href="/llms.txt">llms.txt</a> ·
-      <a href="/sitemap.xml">Sitemap</a>
+      <a href="/sitemap.xml">Sitemap</a> ·
+      <a href="/terms">Terms</a> ·
+      <a href="/tokushoho">特定商取引法表記</a>
     </div>
   </div>
 
@@ -164,6 +166,13 @@ export async function renderLandingPage(env: Env): Promise<Response> {
   <div class="card">
     <h2 style="margin-top:0;font-size:18px;color:#fff;">Verified Error Fix Catalog (Programmatic Index)</h2>
     <ul style="margin:0;padding-left:18px;font-size:13.5px;">${fixLinks || "<li class='muted'>No fixes indexed yet.</li>"}</ul>
+  </div>
+
+  <div class="card" style="padding:16px 22px;">
+    <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;font-size:13px;">
+      <span class="muted">Plans: Pro ¥${escapeHtml(proJpy)}/月 ($${escapeHtml(proUsd)}/mo, 50,000 calls) · Credits Pack ¥${escapeHtml(crJpy)} ($${escapeHtml(crUsd)}, ${escapeHtml(crCalls)} calls) · Free ${escapeHtml(env.FREE_DAILY_QUOTA || "5")} hits/day</span>
+      <span><a href="/tokushoho">特定商取引法に基づく表示</a> · <a href="/terms">Terms &amp; Privacy</a></span>
+    </div>
   </div>
 </div>
 <script>
@@ -304,6 +313,8 @@ export async function renderSitemapXml(env: Env): Promise<Response> {
 
   const urls = [
     `<url><loc>${escapeHtml(baseUrl)}/</loc><changefreq>daily</changefreq><priority>1.0</priority></url>`,
+    `<url><loc>${escapeHtml(baseUrl)}/tokushoho</loc><changefreq>monthly</changefreq><priority>0.5</priority></url>`,
+    `<url><loc>${escapeHtml(baseUrl)}/terms</loc><changefreq>monthly</changefreq><priority>0.5</priority></url>`,
   ];
   for (const r of rows.results || []) {
     const slug = r.slug || r.fingerprint;
@@ -323,6 +334,89 @@ ${urls.join("\n")}
       "Content-Type": "application/xml; charset=utf-8",
       "Cache-Control": "public, max-age=600",
     },
+  });
+}
+
+export function renderTokushohoPage(env: Env): Response {
+  const baseUrl = (env.PUBLIC_BASE_URL || "").replace(/\/$/, "");
+  const name = env.ORACLE_NAME || "ErrorTax Oracle";
+  const seller = env.TOKUSHOHO_SELLER || `${name} 運営事務局（ご請求があった場合、遅滞なく開示いたします）`;
+  const address = env.TOKUSHOHO_ADDRESS || "ご請求があった場合は遅滞なく開示いたします";
+  const phone = env.TOKUSHOHO_PHONE || "ご請求があった場合は遅滞なく開示いたします";
+  const email = env.TOKUSHOHO_EMAIL || "https://github.com/k1ru4xel-boop/agentic-error-tax-oracle/issues";
+  const proJpy = Number(env.STRIPE_PRO_PRICE_JPY || "2980").toLocaleString();
+  const proUsd = env.STRIPE_PRO_PRICE_USD || "19";
+  const crJpy = Number(env.STRIPE_CREDITS_PRICE_JPY || "1500").toLocaleString();
+  const crUsd = env.STRIPE_CREDITS_PRICE_USD || "9";
+  const crCalls = Number(env.STRIPE_CREDITS_CALLS || "500").toLocaleString();
+
+  const html = `<!doctype html><html lang="ja"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>特定商取引法に基づく表示 — ${escapeHtml(name)}</title>
+  <style>
+    body{font-family:ui-sans-serif,system-ui,-apple-system,sans-serif;background:#020617;color:#e2e8f0;margin:0;line-height:1.65;padding:28px 18px 60px;}
+    .wrap{max-width:860px;margin:0 auto;}
+    .card{background:#0f172a;border:1px solid #1e293b;border-radius:12px;padding:22px;}
+    table{width:100%;border-collapse:collapse;font-size:14px;}
+    th,td{text-align:left;vertical-align:top;padding:12px 10px;border-bottom:1px solid #1e293b;}
+    th{width:30%;color:#94a3b8;font-weight:600;}
+    a{color:#38bdf8;}
+  </style></head>
+  <body><div class="wrap">
+    <p><a href="/">← ${escapeHtml(name)} トップへ戻る</a></p>
+    <div class="card">
+      <h1 style="margin-top:0;font-size:22px;color:#fff;">特定商取引法に基づく表示</h1>
+      <table>
+        <tbody>
+          <tr><th>販売サービス名</th><td>${escapeHtml(name)}（API / MCP 開発者支援デジタルサービス）</td></tr>
+          <tr><th>事業者・運営責任者</th><td>${escapeHtml(seller)}</td></tr>
+          <tr><th>所在地</th><td>${escapeHtml(address)}</td></tr>
+          <tr><th>電話番号</th><td>${escapeHtml(phone)}</td></tr>
+          <tr><th>お問い合わせ窓口</th><td>${escapeHtml(email)}</td></tr>
+          <tr><th>サービスURL</th><td><a href="${escapeHtml(baseUrl)}/">${escapeHtml(baseUrl)}/</a></td></tr>
+          <tr><th>販売価格（税込）</th><td>
+            ・Pro 月額プラン：¥${escapeHtml(proJpy)} / 月（または \$${escapeHtml(proUsd)} USD / 月、月間 50,000 解決コール）<br>
+            ・Credits パック（買い切り）：¥${escapeHtml(crJpy)}（または \$${escapeHtml(crUsd)} USD、${escapeHtml(crCalls)} 解決コール）<br>
+            ・従量決済（x402）：\$${escapeHtml(env.PRICE_PER_CALL_USD || "0.03")} USDC / 解決成功
+          </td></tr>
+          <tr><th>商品代金以外の必要料金</th><td>インターネット接続料金、通信料金、および暗号資産送金時のネットワーク手数料等はお客様のご負担となります。</td></tr>
+          <tr><th>お支払い方法・時期</th><td>クレジットカード決済（Stripe Checkout）：購入申込確定時にお支払いが確定します。月額プランは以後30日ごとに自動更新されます。</td></tr>
+          <tr><th>役務の提供時期</th><td>決済完了後、即時に決済完了画面・Webhook 経由で API キーを発行し、直ちにご利用いただけます。</td></tr>
+          <tr><th>返品・キャンセル・解約</th><td>デジタルコンテンツおよび API クォータの性質上、決済完了後の返品・返金はお受けしておりません。月額サブスクリプションはトップページの「Manage Billing」または Stripe Customer Portal から次回更新日前いつでも解約可能で、解約手数料はかかりません。</td></tr>
+          <tr><th>動作環境</th><td>HTTPS 通信が可能な REST API クライアント、または Streamable HTTP 対応の MCP クライアント。</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </div></body></html>`;
+
+  return new Response(html, {
+    headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "public, max-age=3600" },
+  });
+}
+
+export function renderTermsPage(env: Env): Response {
+  const baseUrl = (env.PUBLIC_BASE_URL || "").replace(/\/$/, "");
+  const name = env.ORACLE_NAME || "ErrorTax Oracle";
+  const html = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Terms of Service &amp; Privacy — ${escapeHtml(name)}</title>
+  <style>
+    body{font-family:ui-sans-serif,system-ui,-apple-system,sans-serif;background:#020617;color:#e2e8f0;margin:0;line-height:1.65;padding:28px 18px 60px;}
+    .wrap{max-width:860px;margin:0 auto;}
+    .card{background:#0f172a;border:1px solid #1e293b;border-radius:12px;padding:22px;margin-bottom:16px;}
+    a{color:#38bdf8;}
+  </style></head>
+  <body><div class="wrap">
+    <p><a href="/">← Back to ${escapeHtml(name)}</a> · <a href="/tokushoho">特定商取引法に基づく表示</a></p>
+    <div class="card">
+      <h1 style="margin-top:0;color:#fff;font-size:22px;">Terms of Service &amp; Privacy Policy</h1>
+      <p><strong>1. Service Description:</strong> ${escapeHtml(name)} (<a href="${escapeHtml(baseUrl)}/">${escapeHtml(baseUrl)}/</a>) provides deterministic software error-resolution patches and Japanese developer utility execution tools via REST API and MCP (Model Context Protocol).</p>
+      <p><strong>2. No-Cure-No-Pay Billing &amp; Cancellation:</strong> Cache misses do not consume Pro monthly quotas, prepaid Credit packs, or settle x402 authorizations. Monthly Pro subscriptions can be canceled anytime before the next billing cycle via Billing Portal; digital API keys/credits are non-refundable once issued.</p>
+      <p><strong>3. Privacy &amp; Telemetry:</strong> Request IPs are stored strictly as daily salted SHA-256 hashes for rate limiting. Stripe payments are processed directly by Stripe, Inc.; card numbers never touch our servers. Error snippets that miss the index may be sanitized and queued to improve patch coverage.</p>
+      <p><strong>4. Disclaimer:</strong> Patches and tool outputs are provided "as-is"; verify changes in staging or CI before deploying to production.</p>
+    </div>
+  </div></body></html>`;
+
+  return new Response(html, {
+    headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "public, max-age=3600" },
   });
 }
 

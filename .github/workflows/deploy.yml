@@ -24,6 +24,16 @@ jobs:
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          STRIPE_SECRET_KEY: ${{ secrets.STRIPE_SECRET_KEY }}
+          STRIPE_WEBHOOK_SECRET: ${{ secrets.STRIPE_WEBHOOK_SECRET }}
+          APIFY_PROXY_SECRET: ${{ secrets.APIFY_PROXY_SECRET }}
+          APIFY_ACTOR_URL: ${{ secrets.APIFY_ACTOR_URL }}
+          X402_PAY_TO_ADDRESS: ${{ secrets.X402_PAY_TO_ADDRESS }}
+          RESEND_API_KEY: ${{ secrets.RESEND_API_KEY }}
+          TOKUSHOHO_SELLER: ${{ secrets.TOKUSHOHO_SELLER }}
+          TOKUSHOHO_ADDRESS: ${{ secrets.TOKUSHOHO_ADDRESS }}
+          TOKUSHOHO_PHONE: ${{ secrets.TOKUSHOHO_PHONE }}
+          TOKUSHOHO_EMAIL: ${{ secrets.TOKUSHOHO_EMAIL }}
         run: |
           if [ -z "${CLOUDFLARE_API_TOKEN:-}" ]; then
             echo "CLOUDFLARE_API_TOKEN secret is not set yet; skipping remote D1 migration and Cloudflare deploy."
@@ -92,6 +102,33 @@ jobs:
           npx wrangler d1 execute error_oracle_db --remote --yes --file=./seed_patches.sql
           npm run db:migrate:remote
           npx wrangler deploy
+
+          node -e '
+            const { spawnSync } = require("node:child_process");
+            const keys = [
+              "STRIPE_SECRET_KEY",
+              "STRIPE_WEBHOOK_SECRET",
+              "APIFY_PROXY_SECRET",
+              "APIFY_ACTOR_URL",
+              "X402_PAY_TO_ADDRESS",
+              "RESEND_API_KEY",
+              "TOKUSHOHO_SELLER",
+              "TOKUSHOHO_ADDRESS",
+              "TOKUSHOHO_PHONE",
+              "TOKUSHOHO_EMAIL",
+            ];
+            for (const k of keys) {
+              const v = (process.env[k] || "").trim();
+              if (!v) continue;
+              const r = spawnSync("npx", ["wrangler", "secret", "put", k], {
+                input: v + "\n",
+                encoding: "utf-8",
+                stdio: ["pipe", "pipe", "pipe"],
+                env: process.env,
+              });
+              console.log(`[deploy-secrets] ${k}: ${r.status === 0 ? "synced" : "failed(" + r.status + ")"}`);
+            }
+          '
       - name: Verify Live Endpoints
         if: github.ref == 'refs/heads/main'
         env:

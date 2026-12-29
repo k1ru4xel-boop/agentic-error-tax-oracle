@@ -1,0 +1,40 @@
+name: Configure & Sync Paid Rails (Stripe / Apify / x402)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  configure-rails:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+      - run: npm ci
+      - name: Provision Stripe Webhook, Deploy Apify Actor & Sync Cloudflare Secrets
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          ORACLE_URL: ${{ secrets.ORACLE_URL }}
+          STRIPE_SECRET_KEY: ${{ secrets.STRIPE_SECRET_KEY }}
+          STRIPE_WEBHOOK_SECRET: ${{ secrets.STRIPE_WEBHOOK_SECRET }}
+          APIFY_TOKEN: ${{ secrets.APIFY_TOKEN }}
+          APIFY_PROXY_SECRET: ${{ secrets.APIFY_PROXY_SECRET }}
+          APIFY_ACTOR_URL: ${{ secrets.APIFY_ACTOR_URL }}
+          X402_PAY_TO_ADDRESS: ${{ secrets.X402_PAY_TO_ADDRESS }}
+          RESEND_API_KEY: ${{ secrets.RESEND_API_KEY }}
+          TOKUSHOHO_SELLER: ${{ secrets.TOKUSHOHO_SELLER }}
+          TOKUSHOHO_ADDRESS: ${{ secrets.TOKUSHOHO_ADDRESS }}
+          TOKUSHOHO_PHONE: ${{ secrets.TOKUSHOHO_PHONE }}
+          TOKUSHOHO_EMAIL: ${{ secrets.TOKUSHOHO_EMAIL }}
+        run: node scripts/setup-rails.mjs --auto --no-write-toml
+      - name: Verify Live Endpoints & Active Rails
+        env:
+          ORACLE_URL: ${{ secrets.ORACLE_URL }}
+          RAPIDAPI_PROXY_SECRET: ${{ secrets.RAPIDAPI_PROXY_SECRET }}
+        run: |
+          BASE_URL="${ORACLE_URL:-https://agentic-error-tax-oracle.aros-k1ru4xel.workers.dev}"
+          node scripts/verify-prod.mjs "$BASE_URL" "${RAPIDAPI_PROXY_SECRET:-}"
+          curl -fsS "${BASE_URL%/}/api/v1/catalog"
