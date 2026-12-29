@@ -34,6 +34,7 @@ export interface Env {
   TOKUSHOHO_ADDRESS?: string;      // 任意：特定商取引法表記の所在地
   TOKUSHOHO_PHONE?: string;        // 任意：特定商取引法表記の電話番号
   TOKUSHOHO_EMAIL?: string;        // 任意：特定商取引法表記の問い合わせメールアドレス
+  INDEXNOW_KEY?: string;           // 任意：IndexNow API キー（新規パッチ追加時に検索エンジンへ自動通知）
 }
 
 export interface ErrorPatchRow {

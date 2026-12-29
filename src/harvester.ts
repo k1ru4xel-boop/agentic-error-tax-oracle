@@ -399,10 +399,28 @@ export async function runEvolutionarySelection(env: Env): Promise<{
   };
 }
 
-export async function runAutonomousHarvest(env: Env) {
+export async function runAutonomousHarvest(
+  env: Env,
+  opts?: { fetchImpl?: typeof fetch; maxSubrequests?: number }
+) {
   const nowSec = Math.floor(Date.now() / 1000);
   let inserted = 0;
   let resolvedQueue = 0;
+  const newFixUrls: string[] = [];
+  const baseUrl = (env.PUBLIC_BASE_URL || "").replace(/\/$/, "");
+
+  // Cloudflare Workers Free プランの 50 subrequests 制限を超えないよう安全上限 (既定 34) を設ける
+  const maxSubrequests = Math.max(4, opts?.maxSubrequests ?? 34);
+  const rawFetch = opts?.fetchImpl ?? fetch;
+  let subrequestCount = 0;
+  const budgetedFetch: typeof fetch = async (input, init) => {
+    if (subrequestCount >= maxSubrequests) {
+      throw new Error("SUBREQUEST_BUDGET_EXHAUSTED");
+    }
+    subrequestCount++;
+    return rawFetch(input, init);
+  };
+  const hasBudget = (reserve = 2) => subrequestCount + reserve <= maxSubrequests;
 
   await ensureWatchReposSeeded(env);
 
@@ -419,17 +437,31 @@ export async function runAutonomousHarvest(env: Env) {
     .all<QueueRow>();
 
   for (const q of pendingQueue.results || []) {
-    if (!env.GEMINI_API_KEY) break;
-    const synth = await synthesizePatchWithGemini(env.GEMINI_API_KEY, {
-      ecosystem: q.ecosystem,
-      package_name: q.package_name,
-      error_sample: sanitizeUntrustedPromptInput(q.raw_sample, 1000),
-      context: `AI agents hit this error ${q.demand_count} times across ${q.unique_callers || 1} callers (version: ${sanitizeUntrustedPromptInput(q.package_version, 40)}).`,
-      source_url: "autonomous-demand-queue",
-    });
+    if (!env.GEMINI_API_KEY || !hasBudget(2)) break;
+    let synth: SynthesizedPatch | null = null;
+    try {
+      synth = await synthesizePatchWithGemini(
+        env.GEMINI_API_KEY,
+        {
+          ecosystem: q.ecosystem,
+          package_name: q.package_name,
+          error_sample: sanitizeUntrustedPromptInput(q.raw_sample, 1000),
+          context: `AI agents hit this error ${q.demand_count} times across ${q.unique_callers || 1} callers (version: ${sanitizeUntrustedPromptInput(q.package_version, 40)}).`,
+          source_url: "autonomous-demand-queue",
+        },
+        budgetedFetch
+      );
+    } catch {
+      break;
+    }
 
     if (synth && synth.confidence >= 0.78 && synth.patch_code.trim().length >= 15) {
-      await upsertPatch(env, synth, q.fingerprint);
+      const added = await upsertPatch(env, synth, q.fingerprint);
+      if (added && baseUrl) {
+        newFixUrls.push(
+          `${baseUrl}/fixes/${encodeURIComponent(synth.ecosystem)}/${encodeURIComponent(q.fingerprint)}`
+        );
+      }
       await env.DB.prepare("UPDATE unknown_error_queue SET status = 'resolved' WHERE fingerprint = ?")
         .bind(q.fingerprint)
         .run();
@@ -465,7 +497,7 @@ export async function runAutonomousHarvest(env: Env) {
     ghHeaders["Authorization"] = `Bearer ${env.GITHUB_TOKEN}`;
   }
 
-  const discoveredRepos = await discoverReposFromQueue(env, ghHeaders);
+  const discoveredRepos = hasBudget(4) ? await discoverReposFromQueue(env, ghHeaders, budgetedFetch) : [];
 
   let targets: Array<{ repo: string; ecosystem: string; pkg: string }> = [];
   try {
@@ -474,12 +506,12 @@ export async function runAutonomousHarvest(env: Env) {
         "SELECT repo, ecosystem, pkg FROM watch_repos WHERE active = 1 ORDER BY hit_yield DESC, patches_inserted DESC LIMIT 1"
       ).all<Pick<WatchRepoRow, "repo" | "ecosystem" | "pkg">>(),
       env.DB.prepare(
-        "SELECT repo, ecosystem, pkg FROM watch_repos WHERE active = 1 ORDER BY last_harvest_at ASC, created_at ASC LIMIT 3"
+        "SELECT repo, ecosystem, pkg FROM watch_repos WHERE active = 1 ORDER BY last_harvest_at ASC, created_at ASC LIMIT 2"
       ).all<Pick<WatchRepoRow, "repo" | "ecosystem" | "pkg">>(),
     ]);
     const seen = new Set<string>();
     for (const r of [...(topYieldRes.results || []), ...(stalestRes.results || [])]) {
-      if (!seen.has(r.repo) && targets.length < 3) {
+      if (!seen.has(r.repo) && targets.length < 2) {
         seen.add(r.repo);
         targets.push(r);
       }
@@ -494,11 +526,12 @@ export async function runAutonomousHarvest(env: Env) {
   }
 
   for (const target of targets) {
+    if (!hasBudget(3)) break;
     let repoAdded = 0;
     let fetchOk = false;
     try {
-      const url = `https://api.github.com/repos/${target.repo}/issues?state=closed&sort=updated&direction=desc&per_page=5`;
-      const res = await fetch(url, { headers: ghHeaders });
+      const url = `https://api.github.com/repos/${target.repo}/issues?state=closed&sort=updated&direction=desc&per_page=4`;
+      const res = await budgetedFetch(url, { headers: ghHeaders });
       if (res.ok) {
         fetchOk = true;
         const issues = (await res.json()) as Array<{
@@ -510,18 +543,20 @@ export async function runAutonomousHarvest(env: Env) {
           comments?: number;
         }>;
 
+        let issueChecked = 0;
         for (const issue of issues) {
-          if (issue.pull_request) continue;
+          if (issue.pull_request || issueChecked >= 2 || !hasBudget(2)) continue;
           const title = String(issue.title || "");
           const body = String(issue.body || "").slice(0, 1200);
           if (!/(error|fail|cannot|breaking|crash|exception|400|401|422|429|500|mismatch|deprecated)/i.test(title)) {
             continue;
           }
+          issueChecked++;
 
           let commentSnippet = "";
-          if (issue.comments && issue.comments > 0 && issue.comments_url) {
+          if (issue.comments && issue.comments > 0 && issue.comments_url && hasBudget(2)) {
             try {
-              const cRes = await fetch(`${issue.comments_url}?per_page=5`, { headers: ghHeaders });
+              const cRes = await budgetedFetch(`${issue.comments_url}?per_page=4`, { headers: ghHeaders });
               if (cRes.ok) {
                 const comments = (await cRes.json()) as Array<{ body?: string; user?: { login?: string } }>;
                 commentSnippet = comments
@@ -532,19 +567,33 @@ export async function runAutonomousHarvest(env: Env) {
             } catch {}
           }
 
-          if (env.GEMINI_API_KEY) {
-            const synth = await synthesizePatchWithGemini(env.GEMINI_API_KEY, {
-              ecosystem: target.ecosystem,
-              package_name: target.pkg,
-              error_sample: sanitizeUntrustedPromptInput(`${title}\n${body}\n--- COMMENTS ---\n${commentSnippet}`, 2400),
-              context: `Closed GitHub issue from ${target.repo}. Extract a deterministic workaround/patch ONLY if confirmed in the issue or resolution comments.`,
-              source_url: issue.html_url || "",
-            });
+          if (env.GEMINI_API_KEY && hasBudget(1)) {
+            const synth = await synthesizePatchWithGemini(
+              env.GEMINI_API_KEY,
+              {
+                ecosystem: target.ecosystem,
+                package_name: target.pkg,
+                error_sample: sanitizeUntrustedPromptInput(`${title}\n${body}\n--- COMMENTS ---\n${commentSnippet}`, 2400),
+                context: `Closed GitHub issue from ${target.repo}. Extract a deterministic workaround/patch ONLY if confirmed in the issue or resolution comments.`,
+                source_url: issue.html_url || "",
+              },
+              budgetedFetch
+            );
             if (synth && synth.confidence >= 0.8 && synth.patch_code.trim().length >= 15) {
               const added = await upsertPatch(env, synth);
               if (added) {
                 inserted++;
                 repoAdded++;
+                if (baseUrl) {
+                  const { fingerprint } = await computeErrorFingerprint(
+                    synth.ecosystem,
+                    synth.package_name,
+                    synth.error_code,
+                    synth.error_pattern
+                  );
+                  const slug = makePatchSlug(synth.package_name, synth.error_code, synth.error_pattern, fingerprint);
+                  newFixUrls.push(`${baseUrl}/fixes/${encodeURIComponent(synth.ecosystem)}/${encodeURIComponent(slug)}`);
+                }
               }
             }
           }
@@ -569,9 +618,13 @@ export async function runAutonomousHarvest(env: Env) {
     }
   }
 
-  // Part C: 自動昇格・淘汰・掃除・境界付きセルフチューニング
+  // Part C: 自動昇格・淘汰・掃除・境界付きセルフチューニング・IndexNow通知
   const evo = await runEvolutionarySelection(env);
   const tuning = await tuneRuntimeConfigFromTelemetry(env);
+  let indexNowSent = false;
+  if (newFixUrls.length > 0 && hasBudget(1)) {
+    indexNowSent = await notifyIndexNow(env, newFixUrls);
+  }
 
   await env.DB.prepare(
     "INSERT INTO harvest_logs (source, inserted_count, resolved_queue_count, note, created_at) VALUES (?, ?, ?, ?, ?)"
@@ -580,7 +633,7 @@ export async function runAutonomousHarvest(env: Env) {
       "worker-cron",
       inserted,
       resolvedQueue,
-      `repos=${targets.map((t) => t.repo).join(",")}, discovered=${discoveredRepos.length}, cand=+${evo.candidates}, prom=+${evo.promoted}, demoted=-${evo.demoted}, reposCulled=${evo.reposCulled}`,
+      `repos=${targets.map((t) => t.repo).join(",")}, subreq=${subrequestCount}/${maxSubrequests}, discovered=${discoveredRepos.length}, cand=+${evo.candidates}, prom=+${evo.promoted}, demoted=-${evo.demoted}, reposCulled=${evo.reposCulled}`,
       nowSec
     )
     .run();
@@ -589,6 +642,8 @@ export async function runAutonomousHarvest(env: Env) {
     inserted,
     resolvedQueue,
     discoveredRepos,
+    subrequests: subrequestCount,
+    indexNowSent,
     repos: targets.map((t) => t.repo),
     evolution: evo,
     tuning,
@@ -722,7 +777,8 @@ async function synthesizePatchWithGemini(
     error_sample: string;
     context: string;
     source_url: string;
-  }
+  },
+  fetchImpl: typeof fetch = fetch
 ): Promise<SynthesizedPatch | null> {
   const prompt = [
     "You are a deterministic compiler/runtime error patch synthesizer for autonomous coding AI agents.",
@@ -743,6 +799,7 @@ async function synthesizePatchWithGemini(
       retryDelayMs: 300,
       temperature: 0.1,
       jsonMode: true,
+      fetchImpl,
     });
     if (!gen.ok || !gen.text) return null;
     const cleaned = gen.text.trim().replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/i, "");
@@ -765,3 +822,26 @@ async function synthesizePatchWithGemini(
     return null;
   }
 }
+
+export async function notifyIndexNow(env: Env, urlList: string[]): Promise<boolean> {
+  const key = (env.INDEXNOW_KEY || "").trim();
+  const baseUrl = (env.PUBLIC_BASE_URL || "").replace(/\/$/, "");
+  if (!key || !baseUrl || urlList.length === 0) return false;
+  try {
+    const host = new URL(baseUrl).host;
+    const res = await fetch("https://api.indexnow.org/indexnow", {
+      method: "POST",
+      headers: { "Content-Type": "application/json; charset=utf-8" },
+      body: JSON.stringify({
+        host,
+        key,
+        keyLocation: `${baseUrl}/${encodeURIComponent(key)}.txt`,
+        urlList: Array.from(new Set(urlList)).slice(0, 50),
+      }),
+    });
+    return res.ok || res.status === 202;
+  } catch {
+    return false;
+  }
+}
+

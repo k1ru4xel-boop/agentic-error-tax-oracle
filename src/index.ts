@@ -1,6 +1,7 @@
 import {
   DEFAULT_WATCH_REPOS,
   ensureWatchReposSeeded,
+  notifyIndexNow,
   runAutonomousHarvest,
   runEvolutionarySelection,
   upsertPatch,
@@ -17,6 +18,7 @@ import {
   renderTokushohoPage,
 } from "./pages";
 import {
+  auditDependenciesCore,
   authenticateRequest,
   buildPaymentRequiredResponse,
   buildQuotaChargeStatement,
@@ -266,20 +268,29 @@ export default {
     if (request.method === "GET" && path === "/sitemap.xml") return renderSitemapXml(env);
     if (request.method === "GET" && path === "/openapi.json") return renderOpenApiSpec(env);
     if (request.method === "GET" && path === "/llms.txt") return renderLlmsTxt(env);
+    if (
+      request.method === "GET" &&
+      env.INDEXNOW_KEY &&
+      path === `/${env.INDEXNOW_KEY.trim()}.txt`
+    ) {
+      return new Response(env.INDEXNOW_KEY.trim(), {
+        headers: { "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "public, max-age=3600" },
+      });
+    }
 
     const base = (env.PUBLIC_BASE_URL || "").replace(/\/$/, "");
     if (request.method === "GET" && path === "/.well-known/mcp.json") {
       return discoveryJson({
         $schema: "https://modelcontextprotocol.io/schemas/server-card/v1.0",
         name: "agentic-error-tax-oracle",
-        version: "2.1.0",
+        version: "2.2.0",
         protocolVersion: "2025-11-25",
         endpoint: `${base}/mcp`,
         transport: "streamable-http",
         serverInfo: {
           name: env.ORACLE_NAME || "ErrorTax Oracle",
-          version: "2.1.0",
-          description: "Deterministic code fix patches and Japanese M2M execution tools (No-Cure-No-Pay).",
+          version: "2.2.0",
+          description: "Deterministic code fix patches, dependency audit, and Japanese M2M execution tools (No-Cure-No-Pay).",
           homepage: `${base}/`,
         },
         capabilities: { tools: true, resources: false, prompts: false },
@@ -292,14 +303,15 @@ export default {
       request.method === "GET" &&
       (path === "/.well-known/mcp/server-card.json" || path === "/mcp/server-card")
     ) {
+      const runtimeCfg = await readRuntimeConfig(env);
       return discoveryJson({
         $schema: "https://modelcontextprotocol.io/schemas/server-card/v1.0",
         version: "1.0",
         protocolVersion: "2025-11-25",
         serverInfo: {
           name: "io.github.k1ru4xel-boop/agentic-error-tax-oracle",
-          version: "2.1.0",
-          description: "Deterministic verified fix patches and Japanese M2M execution tools (No-Cure-No-Pay).",
+          version: "2.2.0",
+          description: "Deterministic verified fix patches, dependency audit, and Japanese M2M tools (No-Cure-No-Pay).",
           homepage: `${base}/`,
         },
         transport: {
@@ -309,7 +321,7 @@ export default {
         capabilities: { tools: true, resources: false, prompts: false },
         authentication: {
           required: false,
-          free_daily_quota: Number(env.FREE_DAILY_QUOTA || "5"),
+          free_daily_quota: runtimeCfg.freeDailyQuota,
           methods: ["x-api-key", "bearer", "x402", "rapidapi", "apify"],
         },
       });
@@ -449,8 +461,12 @@ export default {
       return new Response("Not Found", { status: 404 });
     }
 
-    // 2. Stripe Checkout / Billing Portal / Key Usage Self-Service
-    if (request.method === "GET" && path === "/v1/checkout/start") {
+    // 2. Stripe Checkout / Billing Portal / Key Usage & Safe Self-Recovery
+    if ((request.method === "GET" || request.method === "HEAD") && path === "/v1/checkout/start") {
+      if (request.method === "HEAD") {
+        const available = Boolean(env.STRIPE_SECRET_KEY || env.STRIPE_PAYMENT_LINK || env.STRIPE_CREDITS_PAYMENT_LINK);
+        return new Response(null, { status: available ? 200 : 503 });
+      }
       const plan = url.searchParams.get("plan") || "pro";
       const currency = url.searchParams.get("currency") || "usd";
       const email = url.searchParams.get("email") || undefined;
@@ -504,6 +520,121 @@ export default {
     // Stripe Checkout 完了直後のAPIキー即時表示画面
     if (request.method === "GET" && path === "/v1/checkout/success") {
       return renderCheckoutSuccessPage(env, url.searchParams.get("session_id") || "");
+    }
+
+    // 安全なAPIキー再確認（高エントロピー session_id 照合 または RESEND 経由のメール再送のみ）
+    if (request.method === "POST" && path === "/v1/keys/recover") {
+      const body = (await request.json().catch(() => null)) as {
+        session_id?: string;
+        email?: string;
+      } | null;
+      const sessionId = String(body?.session_id || "").trim();
+      const email = String(body?.email || "").trim().toLowerCase();
+
+      if (sessionId) {
+        if (sessionId.length < 16) {
+          return jsonResponse({ error: "Invalid Stripe checkout session_id" }, 400);
+        }
+        let keyRow = await env.DB.prepare(
+          "SELECT api_key, plan, monthly_limit, usage_count, active FROM api_keys WHERE stripe_checkout_session_id = ? LIMIT 1"
+        )
+          .bind(sessionId)
+          .first<{ api_key: string; plan: string; monthly_limit: number; usage_count: number; active: number }>();
+
+        if (!keyRow && env.STRIPE_SECRET_KEY) {
+          try {
+            const sRes = await fetch(
+              `https://api.stripe.com/v1/checkout/sessions/${encodeURIComponent(sessionId)}`,
+              { headers: { Authorization: `Bearer ${env.STRIPE_SECRET_KEY}` } }
+            );
+            if (sRes.ok) {
+              const s = (await sRes.json()) as {
+                mode?: string;
+                payment_status?: string;
+                customer?: string;
+                subscription?: string;
+                customer_email?: string;
+                customer_details?: { email?: string };
+                metadata?: { plan?: string; calls?: string };
+              };
+              if (s.payment_status === "paid") {
+                const isCredits = s.mode === "payment" || s.metadata?.plan === "credits";
+                const plan = isCredits ? "credits" : s.metadata?.plan || "pro";
+                const limit = Math.max(
+                  10,
+                  Number(s.metadata?.calls || (isCredits ? env.STRIPE_CREDITS_CALLS || "500" : "50000"))
+                );
+                const newKey = generateSecureKey(isCredits ? "eto_crd_" : "eto_pro_");
+                const nowSec = Math.floor(Date.now() / 1000);
+                await env.DB.prepare(
+                  `INSERT OR IGNORE INTO api_keys (
+                    api_key, owner_email, plan, monthly_limit, usage_count, period_start,
+                    stripe_customer_id, stripe_subscription_id, stripe_checkout_session_id, active, created_at
+                  ) VALUES (?, ?, ?, ?, 0, ?, ?, ?, ?, 1, ?)`
+                )
+                  .bind(
+                    newKey,
+                    s.customer_details?.email || s.customer_email || "",
+                    plan,
+                    limit,
+                    nowSec,
+                    String(s.customer || ""),
+                    String(s.subscription || ""),
+                    sessionId,
+                    nowSec
+                  )
+                  .run();
+
+                keyRow = await env.DB.prepare(
+                  "SELECT api_key, plan, monthly_limit, usage_count, active FROM api_keys WHERE stripe_checkout_session_id = ? LIMIT 1"
+                )
+                  .bind(sessionId)
+                  .first<{ api_key: string; plan: string; monthly_limit: number; usage_count: number; active: number }>();
+              }
+            }
+          } catch {}
+        }
+
+        if (!keyRow) {
+          return jsonResponse({ error: "No paid API key found for this session_id yet" }, 404);
+        }
+        return jsonResponse({
+          ok: true,
+          api_key: keyRow.api_key,
+          plan: keyRow.plan,
+          monthly_limit: keyRow.monthly_limit,
+          usage_count: keyRow.usage_count,
+          active: keyRow.active === 1,
+        });
+      }
+
+      if (email && email.includes("@")) {
+        if (!env.RESEND_API_KEY) {
+          return jsonResponse({
+            ok: false,
+            email_delivery_configured: false,
+            message:
+              "Email resend is not enabled on this deployment. Recover your key using your Stripe Checkout session_id (cs_live_...) or /v1/checkout/success?session_id=... URL.",
+          });
+        }
+        const rows = await env.DB.prepare(
+          "SELECT api_key, plan, monthly_limit FROM api_keys WHERE lower(owner_email) = ? AND active = 1 ORDER BY created_at DESC LIMIT 3"
+        )
+          .bind(email)
+          .all<{ api_key: string; plan: string; monthly_limit: number }>();
+        for (const r of rows.results || []) {
+          const emailJob = sendApiKeyEmail(env, email, r.api_key, r.plan, r.monthly_limit);
+          if (ctx) ctx.waitUntil(emailJob);
+          else await emailJob;
+        }
+        return jsonResponse({
+          ok: true,
+          email_delivery_configured: true,
+          message: "If an active key exists for this email address, it has been sent.",
+        });
+      }
+
+      return jsonResponse({ error: "Provide session_id (cs_live_...) or email" }, 400);
     }
 
     if (request.method === "GET" && path === "/v1/keys/usage") {
@@ -582,6 +713,60 @@ export default {
         ).first(),
       ]);
       return jsonResponse({ ...p, ...b });
+    }
+
+    // 3b. Dependency Batch Audit (No-Cure-No-Pay: 0 findings consumes zero quota)
+    if (request.method === "POST" && path === "/v1/audit/dependencies") {
+      const auth = await authenticateRequest(request, env);
+      if (!auth.allowed) {
+        await safeInsertBillingEvent(env, {
+          rail: "blocked_402",
+          endpoint: "/v1/audit/dependencies",
+          callerHash: auth.callerHash,
+          meta: { variant: auth.ctaVariant || "roi_first" },
+        });
+        return buildPaymentRequiredResponse(env, auth.paymentError, request.url, {
+          ctaVariant: auth.ctaVariant,
+        });
+      }
+
+      const body = (await request.json().catch(() => null)) as {
+        dependencies?: Record<string, string>;
+        package_json?: string | Record<string, unknown>;
+        requirements_txt?: string;
+        packages?: string[];
+        ecosystem?: string;
+      } | null;
+      if (!body) {
+        return jsonResponse({ error: "Invalid JSON body" }, 400);
+      }
+
+      const result = await auditDependenciesCore(env, body, auth, "/v1/audit/dependencies");
+      const charged = result.status === "findings_detected";
+      let settleHeaders: Record<string, string> = {};
+      if (auth.x402Pending && charged) {
+        const settle = await settleX402Payment(env, auth.x402Pending);
+        if (!settle.settled) {
+          return buildPaymentRequiredResponse(env, settle.reason || "x402 settlement failed", request.url, {
+            ctaVariant: auth.ctaVariant,
+          });
+        }
+        settleHeaders = settle.headers;
+      }
+
+      const remainingAfter =
+        auth.remainingFree !== undefined
+          ? Math.max(0, auth.remainingFree - (charged ? 1 : 0))
+          : undefined;
+      const quotaNotice = buildQuotaNotice(env, auth, charged);
+      const payload = quotaNotice ? { ...result, quota_notice: quotaNotice } : result;
+
+      return jsonResponse(payload, 200, {
+        "X-Billing-Rail": auth.rail,
+        ...(remainingAfter !== undefined ? { "X-Free-Remaining": String(remainingAfter) } : {}),
+        ...(auth.ctaVariant ? { "X-CTA-Variant": auth.ctaVariant } : {}),
+        ...settleHeaders,
+      });
     }
 
     // 4. Core Monetized Endpoint: POST /v1/resolve (No-Cure-No-Pay)
@@ -717,11 +902,13 @@ export default {
     if (request.method === "GET" && path === "/v1/patches") {
       const auth = await authenticateRequest(request, env);
       if (!auth.allowed) {
-        await env.DB.prepare(
-          "INSERT INTO billing_events (rail, endpoint, caller_hash, matched, tokens_saved, created_at) VALUES ('blocked_402', '/v1/patches', ?, 0, 0, ?)"
-        )
-          .bind(auth.callerHash, Math.floor(Date.now() / 1000))
-          .run();
+        await safeInsertBillingEvent(env, {
+          rail: "blocked_402",
+          endpoint: "/v1/patches",
+          callerHash: auth.callerHash,
+          matched: 0,
+          tokensSaved: 0,
+        });
         return buildPaymentRequiredResponse(env, auth.paymentError, request.url);
       }
 
@@ -745,9 +932,10 @@ export default {
       sql += ` ORDER BY hit_count DESC LIMIT ${isPaid ? 30 : 5}`;
       const rows = await env.DB.prepare(sql).bind(...binds).all();
       const patches = rows.results || [];
+      const hasMatches = patches.length > 0;
 
       let settleHeaders: Record<string, string> = {};
-      if (auth.x402Pending && patches.length > 0) {
+      if (auth.x402Pending && hasMatches) {
         const settle = await settleX402Payment(env, auth.x402Pending);
         if (!settle.settled) {
           return buildPaymentRequiredResponse(env, settle.reason || "x402 settlement failed", request.url);
@@ -755,37 +943,63 @@ export default {
         settleHeaders = settle.headers;
       }
 
-      const nowSec = Math.floor(Date.now() / 1000);
-      const stmts: D1PreparedStatement[] = [
-        env.DB.prepare(
-          "INSERT INTO billing_events (rail, endpoint, caller_hash, matched, tokens_saved, created_at) VALUES (?, '/v1/patches', ?, 1, 1000, ?)"
-        ).bind(auth.rail, auth.callerHash, nowSec),
-      ];
-      const chargeStmt = buildQuotaChargeStatement(env, auth, true);
-      if (chargeStmt) stmts.push(chargeStmt);
-      await env.DB.batch(stmts);
+      await safeInsertBillingEvent(env, {
+        rail: auth.rail,
+        endpoint: "/v1/patches",
+        callerHash: auth.callerHash,
+        matched: hasMatches ? 1 : 0,
+        tokensSaved: hasMatches ? 1000 : 0,
+        meta: { count: patches.length },
+      });
+      const chargeStmt = buildQuotaChargeStatement(env, auth, hasMatches);
+      if (chargeStmt) await chargeStmt.run();
+      const quotaNotice = buildQuotaNotice(env, auth, hasMatches);
 
       return jsonResponse(
         {
           billing_rail: auth.rail,
+          quota_charged: hasMatches,
+          ...(quotaNotice ? { quota_notice: quotaNotice } : {}),
           ...(isPaid ? {} : { notice: "Free tier returns patch summaries only (max 5). Upgrade for full patch_code." }),
           patches,
         },
         200,
         {
           "X-Billing-Rail": auth.rail,
+          "X-CTA-Variant": auth.ctaVariant || "roi_first",
           ...settleHeaders,
         }
       );
     }
 
-    // 8. Native AI Agent Endpoint: POST /mcp & GET /mcp discovery
+    // 8. Native AI Agent Endpoint: POST /mcp & GET /mcp discovery / SSE handshake
     if (request.method === "GET" && path === "/mcp") {
+      const accept = (request.headers.get("Accept") || "").toLowerCase();
+      if (accept.includes("text/event-stream")) {
+        const sessionId = crypto.randomUUID();
+        const stream = new ReadableStream({
+          start(controller) {
+            const encoder = new TextEncoder();
+            controller.enqueue(encoder.encode(`retry: 15000\n\nevent: endpoint\ndata: ${base}/mcp\n\n`));
+            controller.close();
+          },
+        });
+        return new Response(stream, {
+          status: 200,
+          headers: {
+            "Content-Type": "text/event-stream; charset=utf-8",
+            "Cache-Control": "no-cache, no-transform",
+            "Mcp-Session-Id": sessionId,
+            "Access-Control-Allow-Origin": "*",
+            "Access-Control-Expose-Headers": "Mcp-Session-Id",
+          },
+        });
+      }
       return discoveryJson({
         name: "agentic-error-tax-oracle",
-        version: "2.1.0",
+        version: "2.2.0",
         transport: "streamable-http",
-        usage: "Send JSON-RPC 2.0 POST requests (initialize, tools/list, tools/call, server/discover) to this endpoint.",
+        usage: "Send JSON-RPC 2.0 POST requests (initialize, notifications/initialized, ping, tools/list, tools/call, server/discover) to this endpoint.",
         server_card: `${base}/.well-known/mcp/server-card.json`,
       });
     }
@@ -880,7 +1094,25 @@ export default {
         .bind(inserted, resolvedQueue, `deep-harvest cand=+${evo.candidates}, prom=+${evo.promoted}, demoted=-${evo.demoted}`, nowSec)
         .run();
 
-      return jsonResponse({ ok: true, inserted, resolvedQueue, evolution: evo });
+      let indexNowCount = 0;
+      if (inserted > 0 && base && (env.INDEXNOW_KEY || "").trim()) {
+        const recentRows = await env.DB.prepare(
+          "SELECT ecosystem, slug, fingerprint FROM error_patches WHERE verified = 1 AND created_at >= ? ORDER BY id DESC LIMIT ?"
+        )
+          .bind(nowSec - 60, Math.min(inserted, 50))
+          .all<{ ecosystem: string; slug: string | null; fingerprint: string }>();
+        const newUrls = (recentRows.results || []).map(
+          (r) => `${base}/fixes/${encodeURIComponent(r.ecosystem)}/${encodeURIComponent(r.slug || r.fingerprint)}`
+        );
+        indexNowCount = newUrls.length;
+        if (newUrls.length > 0 && ctx) {
+          ctx.waitUntil(notifyIndexNow(env, newUrls));
+        } else if (newUrls.length > 0) {
+          await notifyIndexNow(env, newUrls);
+        }
+      }
+
+      return jsonResponse({ ok: true, inserted, resolvedQueue, evolution: evo, indexnow_queued: indexNowCount });
     }
 
     if (request.method === "GET" && path === "/v1/internal/telemetry") {

@@ -2,12 +2,12 @@
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
   "name": "io.github.k1ru4xel-boop/agentic-error-tax-oracle",
   "title": "ErrorTax Oracle — Deterministic Code Patches & JP M2M Tools",
-  "description": "Verified error fix patches and deterministic Japanese API/business M2M tools via MCP & REST.",
+  "description": "Verified error fix patches, dependency auditing, and JP M2M execution tools via MCP & REST.",
   "repository": {
     "url": "https://github.com/k1ru4xel-boop/agentic-error-tax-oracle",
     "source": "github"
   },
-  "version": "2.1.0",
+  "version": "2.2.0",
   "remotes": [
     {
       "type": "streamable-http",

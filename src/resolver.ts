@@ -998,3 +998,154 @@ export async function recordExplicitFeedback(
   await invalidateEdgeCachedPatch(row.fingerprint);
   return { ok: true, updated: true };
 }
+
+export interface DependencyAuditInput {
+  dependencies?: Record<string, string>;
+  package_json?: string | Record<string, unknown>;
+  requirements_txt?: string;
+  packages?: string[];
+  ecosystem?: string;
+}
+
+export async function auditDependenciesCore(
+  env: Env,
+  input: DependencyAuditInput,
+  auth: AuthResult,
+  endpoint = "/v1/audit/dependencies"
+): Promise<Record<string, unknown>> {
+  const startMs = Date.now();
+  const nowSec = Math.floor(startMs / 1000);
+  const baseUrl = (env.PUBLIC_BASE_URL || "").replace(/\/$/, "");
+  const pkgMap = new Map<string, string>();
+
+  const addPkg = (rawName: string, rawVer = "") => {
+    const name = String(rawName || "").trim().toLowerCase().replace(/[<>=!~^].*$/, "").trim();
+    if (!name || name.length > 100 || name.startsWith("#")) return;
+    if (!pkgMap.has(name)) {
+      pkgMap.set(name, String(rawVer || "*").trim().slice(0, 40));
+    }
+  };
+
+  if (input.dependencies && typeof input.dependencies === "object") {
+    for (const [k, v] of Object.entries(input.dependencies)) addPkg(k, String(v));
+  }
+
+  if (input.package_json) {
+    try {
+      const pj =
+        typeof input.package_json === "string" ? (JSON.parse(input.package_json) as Record<string, unknown>) : input.package_json;
+      for (const sec of ["dependencies", "devDependencies", "peerDependencies", "optionalDependencies"]) {
+        const obj = pj?.[sec];
+        if (obj && typeof obj === "object") {
+          for (const [k, v] of Object.entries(obj as Record<string, unknown>)) {
+            addPkg(k, String(v || "*"));
+          }
+        }
+      }
+    } catch {
+      // Ignore invalid JSON snippet gracefully
+    }
+  }
+
+  if (input.requirements_txt) {
+    for (const line of String(input.requirements_txt).split(/\r?\n/)) {
+      const clean = line.split("#")[0].trim();
+      if (!clean || clean.startsWith("-")) continue;
+      const m = clean.match(/^([a-zA-Z0-9_.\-\[\]]+)\s*([<>=!~].+)?$/);
+      if (m) addPkg(m[1].replace(/\[.*\]$/, ""), m[2] || "*");
+    }
+  }
+
+  for (const p of input.packages || []) {
+    addPkg(p, "*");
+  }
+
+  // Normalize common aliases so e.g. next.js -> next also matches
+  const searchNames = new Set<string>();
+  for (const name of pkgMap.keys()) {
+    searchNames.add(name);
+    if (name === "nextjs" || name === "next.js") searchNames.add("next");
+    if (name === "prisma") searchNames.add("@prisma/client");
+    if (name === "@line/bot-sdk") searchNames.add("line-messaging-api");
+  }
+
+  const pkgList = Array.from(searchNames).slice(0, 40);
+  if (pkgList.length === 0) {
+    return {
+      status: "clean",
+      scanned_packages: 0,
+      findings_count: 0,
+      quota_charged: false,
+      billing_rail: auth.rail,
+      findings: [],
+      message: "No dependencies parsed. Supply dependencies object, package_json, requirements_txt, or packages array.",
+    };
+  }
+
+  const placeholders = pkgList.map(() => "?").join(", ");
+  let sql = `SELECT * FROM error_patches WHERE verified = 1 AND lower(package_name) IN (${placeholders})`;
+  const binds: unknown[] = [...pkgList];
+  const ecoFilter = String(input.ecosystem || "").trim().toLowerCase();
+  if (ecoFilter) {
+    sql += " AND lower(ecosystem) = ?";
+    binds.push(ecoFilter);
+  }
+  sql += " ORDER BY hit_count DESC, confidence DESC LIMIT 30";
+
+  const rowsRes = await env.DB.prepare(sql).bind(...binds).all<ErrorPatchRow>();
+  const matchedRows = rowsRes.results || [];
+  const hasFindings = matchedRows.length > 0;
+  const latencyMs = Math.max(1, Date.now() - startMs);
+  const tokensSaved = hasFindings ? Math.min(25000, matchedRows.length * 4200) : 0;
+
+  const stmts: D1PreparedStatement[] = [
+    env.DB.prepare(
+      "INSERT INTO billing_events (rail, endpoint, caller_hash, fingerprint, matched, tokens_saved, latency_ms, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
+    ).bind(
+      auth.rail,
+      endpoint,
+      auth.callerHash,
+      hasFindings ? `audit:${pkgList.length}` : "",
+      hasFindings ? 1 : 0,
+      tokensSaved,
+      latencyMs,
+      nowSec
+    ),
+  ];
+
+  const chargeStmt = buildQuotaChargeStatement(env, auth, hasFindings);
+  if (chargeStmt) stmts.push(chargeStmt);
+  await env.DB.batch(stmts);
+
+  const isPaid = auth.rail !== "free";
+  const findings = matchedRows.map((r) => {
+    const slugOrFp = r.slug || r.fingerprint;
+    const suppliedVersion = pkgMap.get(r.package_name.toLowerCase()) || "*";
+    return {
+      package_name: r.package_name,
+      supplied_version: suppliedVersion,
+      affected_version_range: r.version_range,
+      ecosystem: r.ecosystem,
+      error_code: r.error_code,
+      lifecycle: r.lifecycle,
+      root_cause: r.root_cause,
+      fix_summary: r.fix_summary,
+      ...(isPaid ? { patch_code: r.patch_code, workaround_cmd: r.workaround_cmd || null } : {}),
+      seo_url: baseUrl ? `${baseUrl}/fixes/${encodeURIComponent(r.ecosystem)}/${encodeURIComponent(slugOrFp)}` : "",
+    };
+  });
+
+  return {
+    status: hasFindings ? "findings_detected" : "clean",
+    scanned_packages: pkgMap.size,
+    findings_count: findings.length,
+    quota_charged: hasFindings,
+    billing_rail: auth.rail,
+    estimated_tokens_saved: tokensSaved,
+    ...(hasFindings && !isPaid
+      ? { notice: "Free tier omits full patch_code in bulk audit; resolve individually or upgrade to unlock full code snippets." }
+      : {}),
+    findings,
+  };
+}
+
