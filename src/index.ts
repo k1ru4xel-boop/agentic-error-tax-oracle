@@ -1417,12 +1417,41 @@ export default {
     }
 
     // 11. Admin Monitor & Key Console (Fail-Closed)
+    const renderAdminLoginHtml = (invalidToken = false) =>
+      `<!doctype html><html lang="ja"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+      <title>管理コンソール ログイン — ErrorTax Oracle</title>
+      <style>
+        *{box-sizing:border-box}
+        body{font-family:system-ui,-apple-system,sans-serif;background:#f4f6f8;color:#0f172a;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0;padding:20px;}
+        .card{background:#fff;border:1px solid #e2e8f0;padding:28px;border-radius:14px;width:100%;max-width:380px;box-shadow:0 4px 16px rgba(15,23,42,.06);}
+        h2{margin:0 0 6px;font-size:19px;font-weight:800;}
+        p{margin:0 0 18px;font-size:13px;color:#475569;}
+        .err{background:#fef2f2;border:1px solid #fecaca;color:#991b1b;padding:10px 12px;border-radius:8px;font-size:12.5px;margin-bottom:14px;}
+        label{display:block;font-size:12px;font-weight:700;color:#475569;margin-bottom:6px;}
+        input{width:100%;padding:10px 12px;border:1px solid #cbd5e1;border-radius:8px;font-size:14px;}
+        button{width:100%;margin-top:14px;padding:11px;background:#2563eb;color:#fff;border:0;border-radius:8px;font-weight:700;font-size:14px;cursor:pointer;}
+        button:hover{background:#1d4ed8;}
+        .back{display:block;text-align:center;margin-top:14px;font-size:12.5px;color:#64748b;text-decoration:none;}
+      </style></head><body>
+      <form method="POST" action="/admin/login" class="card">
+        <h2>ErrorTax Oracle 管理コンソール</h2>
+        <p>利用状況・収益・AI自律進化モニターにアクセスするには管理トークンを入力してください。</p>
+        ${invalidToken ? `<div class="err">管理トークンが一致しません。再度ご確認ください。</div>` : ""}
+        <label for="adm-token">ADMIN_TOKEN</label>
+        <input id="adm-token" name="token" type="password" placeholder="管理トークンを入力" required autofocus>
+        <button type="submit">ログイン</button>
+        <a href="/" class="back">← 公開トップページへ戻る</a>
+      </form></body></html>`;
+
     if (path === "/admin/login" && request.method === "POST") {
       if (!env.ADMIN_TOKEN) return new Response("ADMIN_TOKEN not configured", { status: 503 });
       const fd = await request.formData();
       const token = String(fd.get("token") || "").trim();
       if (!timingSafeEqual(token, env.ADMIN_TOKEN)) {
-        return new Response("Invalid token", { status: 401 });
+        return new Response(renderAdminLoginHtml(true), {
+          status: 401,
+          headers: { "Content-Type": "text/html; charset=utf-8" },
+        });
       }
       const isHttps = url.protocol === "https:";
       return new Response(null, {
@@ -1434,28 +1463,39 @@ export default {
       });
     }
 
+    if (path === "/admin/logout" && request.method === "POST") {
+      const isHttps = url.protocol === "https:";
+      return new Response(null, {
+        status: 302,
+        headers: {
+          Location: "/admin",
+          "Set-Cookie": `eto_admin=; Path=/admin; HttpOnly; SameSite=Lax;${isHttps ? " Secure;" : ""} Max-Age=0`,
+        },
+      });
+    }
+
     if (path === "/admin" || path.startsWith("/admin/")) {
       if (!isAdmin(request, env)) {
         if (!env.ADMIN_TOKEN) {
           return jsonResponse({ error: "Admin disabled: ADMIN_TOKEN secret is not configured" }, 503);
         }
         if (path === "/admin" && request.method === "GET") {
-          return new Response(
-            `<!doctype html><html lang="ja"><meta charset="utf-8"><body style="font-family:system-ui;background:#020617;color:#fff;display:flex;align-items:center;justify-content:center;min-height:100vh;">
-            <form method="POST" action="/admin/login" style="background:#0f172a;padding:24px;border-radius:10px;width:320px;">
-              <h2 style="margin-top:0;">Oracle Admin</h2>
-              <input name="token" type="password" placeholder="ADMIN_TOKEN" required style="width:100%;padding:10px;box-sizing:border-box;">
-              <button style="width:100%;margin-top:10px;padding:10px;background:#2563eb;color:#fff;border:0;border-radius:6px;font-weight:700;">Login</button>
-            </form></body></html>`,
-            { headers: { "Content-Type": "text/html; charset=utf-8" } }
-          );
+          return new Response(renderAdminLoginHtml(false), {
+            headers: { "Content-Type": "text/html; charset=utf-8" },
+          });
         }
         return jsonResponse({ error: "Unauthorized" }, 401);
       }
 
       if (path === "/admin/harvest") {
         const stats = await runAutonomousHarvest(env);
-        if (request.method === "POST") return Response.redirect(`${url.origin}/admin`, 302);
+        if (request.method === "POST") {
+          const detail = `追加+${stats.inserted} / キュー解決${stats.resolvedQueue} / 昇格+${stats.evolution.promoted} / 淘汰-${stats.evolution.demoted}`;
+          return Response.redirect(
+            `${url.origin}/admin?notice=harvest_ok&detail=${encodeURIComponent(detail)}#evolution`,
+            302
+          );
+        }
         return jsonResponse({ ok: true, stats });
       }
 
@@ -1482,7 +1522,7 @@ export default {
             .bind(ctaRaw, nowSec)
             .run();
         }
-        return Response.redirect(`${url.origin}/admin`, 302);
+        return Response.redirect(`${url.origin}/admin?notice=config_saved#rails`, 302);
       }
 
       if (path === "/admin/keys/issue" && request.method === "POST") {
@@ -1512,7 +1552,7 @@ export default {
         if (ct.includes("application/json")) {
           return jsonResponse({ ok: true, api_key: newKey, plan, monthly_limit: limit });
         }
-        return Response.redirect(`${url.origin}/admin?issued=${encodeURIComponent(newKey)}`, 302);
+        return Response.redirect(`${url.origin}/admin?issued=${encodeURIComponent(newKey)}#rails`, 302);
       }
 
       if (path === "/admin/keys/toggle" && request.method === "POST") {
@@ -1522,10 +1562,15 @@ export default {
         if (key) {
           await env.DB.prepare("UPDATE api_keys SET active = ? WHERE api_key = ?").bind(nextActive, key).run();
         }
-        return Response.redirect(`${url.origin}/admin`, 302);
+        return Response.redirect(`${url.origin}/admin?notice=key_toggled#rails`, 302);
       }
 
-      return renderAdminDashboard(env, url.searchParams.get("issued") || "");
+      return renderAdminDashboard(
+        env,
+        url.searchParams.get("issued") || "",
+        url.searchParams.get("notice") || "",
+        url.searchParams.get("detail") || ""
+      );
     }
 
     return new Response("Not Found", { status: 404 });
