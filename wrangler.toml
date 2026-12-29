@@ -17,17 +17,15 @@ ORACLE_NAME = "ErrorTax Oracle"
 FREE_DAILY_QUOTA = "5"
 PRICE_PER_CALL_USD = "0.03"
 
-# 既存マーケットプレイス・課金リンク（接続後に記入するとHTTP 402やトップページへ自動反映）
+# 既存マーケットプレイス・課金リンク（接続後に Cloudflare Secrets または下の Vars へ設定すると自動反映）
 RAPIDAPI_LISTING_URL = "https://rapidapi.com/%E3%81%8D%E3%82%8B/api/errortax-oracle"
-APIFY_ACTOR_URL = ""
-STRIPE_PAYMENT_LINK = ""
-STRIPE_CREDITS_PAYMENT_LINK = ""
+# APIFY_ACTOR_URL, STRIPE_PAYMENT_LINK, STRIPE_CREDITS_PAYMENT_LINK, X402_PAY_TO_ADDRESS は
+# 未設定時に [vars] に空文字("")を置くと wrangler secret put と競合・上書きされるため、
+# Cloudflare Secrets（または GitHub Actions Configure Rails）で管理します。
 STRIPE_PRO_PRICE_JPY = "2980"
 STRIPE_PRO_PRICE_USD = "19"
 STRIPE_CREDITS_PRICE_JPY = "1500"
 STRIPE_CREDITS_PRICE_USD = "9"
 STRIPE_CREDITS_CALLS = "500"
-# 任意：x402（HTTP 402自律エージェント直接マイクロ決済）受取ウォレットアドレス（Base USDC等）
-X402_PAY_TO_ADDRESS = ""
 X402_NETWORK = "base"
 X402_FACILITATOR_URL = "https://x402.org/facilitator"

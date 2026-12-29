@@ -1038,6 +1038,8 @@ test("12. MCP discovery manifests, x402 discovery, Apify Store auth & repo manif
   // 12a. Live discovery & catalog routes
   const discoveryPaths = [
     "/robots.txt",
+    "/tokushoho",
+    "/terms",
     "/.well-known/mcp.json",
     "/.well-known/mcp/server-card.json",
     "/mcp/server-card",
@@ -1057,6 +1059,24 @@ test("12. MCP discovery manifests, x402 discovery, Apify Store auth & repo manif
   const robotsTxt = await (await worker.fetch(new Request("https://oracle.example.workers.dev/robots.txt"), env)).text();
   assert.ok(robotsTxt.includes("Sitemap: https://oracle.example.workers.dev/sitemap.xml"));
   assert.ok(robotsTxt.includes("Disallow: /admin"));
+
+  const { env: customTokushohoEnv } = createTestEnv({
+    TOKUSHOHO_SELLER: "テスト事業者 <script>alert(1)</script>",
+    TOKUSHOHO_EMAIL: "support@example.jp",
+  });
+  const tokushohoHtml = await (
+    await worker.fetch(new Request("https://oracle.example.workers.dev/tokushoho"), customTokushohoEnv)
+  ).text();
+  assert.ok(tokushohoHtml.includes("特定商取引法に基づく表示"));
+  assert.ok(tokushohoHtml.includes("support@example.jp"));
+  assert.ok(!tokushohoHtml.includes("<script>alert(1)</script>"), "Tokushoho fields must be HTML-escaped");
+
+  const termsHtml = await (await worker.fetch(new Request("https://oracle.example.workers.dev/terms"), env)).text();
+  assert.ok(termsHtml.includes("Terms of Service"));
+
+  const sitemapXml = await (await worker.fetch(new Request("https://oracle.example.workers.dev/sitemap.xml"), env)).text();
+  assert.ok(sitemapXml.includes("/tokushoho"));
+  assert.ok(sitemapXml.includes("/terms"));
 
   const cardJson = await (await worker.fetch(new Request("https://oracle.example.workers.dev/.well-known/mcp/server-card.json"), env)).json();
   assert.equal(cardJson.transport.type, "streamable-http");

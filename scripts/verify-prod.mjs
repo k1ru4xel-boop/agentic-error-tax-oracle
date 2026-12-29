@@ -36,6 +36,8 @@ async function main() {
   const paths = [
     "/",
     "/robots.txt",
+    "/tokushoho",
+    "/terms",
     "/openapi.json",
     "/llms.txt",
     "/sitemap.xml",

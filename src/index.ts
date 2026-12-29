@@ -7,6 +7,8 @@ import {
   renderFixDetailPage,
   renderLandingPage,
   renderSitemapXml,
+  renderTermsPage,
+  renderTokushohoPage,
 } from "./pages";
 import {
   authenticateRequest,
@@ -243,6 +245,8 @@ export default {
         }
       );
     }
+    if (request.method === "GET" && path === "/tokushoho") return renderTokushohoPage(env);
+    if (request.method === "GET" && path === "/terms") return renderTermsPage(env);
     if (request.method === "GET" && path === "/sitemap.xml") return renderSitemapXml(env);
     if (request.method === "GET" && path === "/openapi.json") return renderOpenApiSpec(env);
     if (request.method === "GET" && path === "/llms.txt") return renderLlmsTxt(env);
