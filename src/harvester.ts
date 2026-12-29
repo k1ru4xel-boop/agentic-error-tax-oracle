@@ -324,7 +324,7 @@ async function synthesizePatchWithGemini(
   ].join("\n");
 
   try {
-    const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${encodeURIComponent(apiKey)}`;
+    const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent?key=${encodeURIComponent(apiKey)}`;
     const res = await fetch(endpoint, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -339,7 +339,8 @@ async function synthesizePatchWithGemini(
     };
     const text = data.candidates?.[0]?.content?.parts?.[0]?.text;
     if (!text) return null;
-    const p = JSON.parse(text) as Partial<SynthesizedPatch>;
+    const cleaned = text.trim().replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/i, "");
+    const p = JSON.parse(cleaned) as Partial<SynthesizedPatch>;
     if (!p.error_pattern || !p.root_cause || !p.patch_code) return null;
     return {
       ecosystem: input.ecosystem,
