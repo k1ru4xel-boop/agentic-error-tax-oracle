@@ -590,7 +590,16 @@ export async function renderCheckoutSuccessPage(env: Env, sessionId: string): Pr
   return new Response(html, { headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" } });
 }
 
-export async function renderAdminDashboard(env: Env, issuedKey = ""): Promise<Response> {
+export async function renderAdminDashboard(
+  env: Env,
+  issuedKey = "",
+  notice = "",
+  detail = ""
+): Promise<Response> {
+  const nowSec = Math.floor(Date.now() / 1000);
+  const dayAgoSec = nowSec - 86400;
+  const sevenDaysAgoSec = nowSec - 6 * 86400;
+
   const [
     patchCnt,
     lifecycleRows,
@@ -603,6 +612,10 @@ export async function renderAdminDashboard(env: Env, issuedKey = ""): Promise<Re
     watchRows,
     strategyRows,
     variantMetaRows,
+    stats24h,
+    dailyTrendRows,
+    recentEventsRows,
+    topPatchesRows,
   ] = await Promise.all([
     env.DB.prepare("SELECT COUNT(*) as cnt FROM error_patches").first<{ cnt: number }>(),
     env.DB.prepare(
@@ -651,12 +664,84 @@ export async function renderAdminDashboard(env: Env, issuedKey = ""): Promise<Re
     )
       .all<{ rail: string; meta: string }>()
       .catch(() => ({ results: [] as Array<{ rail: string; meta: string }> })),
+    env.DB.prepare(
+      `SELECT
+        COUNT(*) as calls_24h,
+        COALESCE(SUM(CASE WHEN matched = 1 THEN 1 ELSE 0 END), 0) as hits_24h,
+        COALESCE(SUM(CASE WHEN rail IN ('rapidapi','apify','stripe_key','x402') AND matched = 1 THEN 1 ELSE 0 END), 0) as paid_hits_24h,
+        COUNT(DISTINCT CASE WHEN caller_hash != '' THEN caller_hash END) as callers_24h
+       FROM billing_events WHERE created_at >= ?`
+    )
+      .bind(dayAgoSec)
+      .first<{ calls_24h: number; hits_24h: number; paid_hits_24h: number; callers_24h: number }>()
+      .catch(() => ({ calls_24h: 0, hits_24h: 0, paid_hits_24h: 0, callers_24h: 0 })),
+    env.DB.prepare(
+      `SELECT
+        strftime('%m/%d', created_at + 32400, 'unixepoch') as day_jst,
+        COUNT(*) as total_calls,
+        COALESCE(SUM(CASE WHEN rail IN ('rapidapi','apify','stripe_key','x402') AND matched = 1 THEN 1 ELSE 0 END), 0) as paid_hits,
+        COALESCE(SUM(CASE WHEN rail = 'free' AND matched = 1 THEN 1 ELSE 0 END), 0) as free_hits
+       FROM billing_events
+       WHERE created_at >= ? AND rail IN ('free','rapidapi','apify','stripe_key','x402','blocked_402')
+       GROUP BY day_jst
+       ORDER BY MIN(created_at) ASC`
+    )
+      .bind(sevenDaysAgoSec)
+      .all<{ day_jst: string; total_calls: number; paid_hits: number; free_hits: number }>()
+      .catch(() => ({ results: [] as Array<{ day_jst: string; total_calls: number; paid_hits: number; free_hits: number }> })),
+    env.DB.prepare(
+      `SELECT
+        b.rail, b.endpoint, b.caller_hash, b.fingerprint, b.matched, b.tokens_saved, b.latency_ms, b.meta, b.created_at,
+        p.ecosystem, p.package_name, p.error_code, p.slug
+       FROM billing_events b
+       LEFT JOIN error_patches p ON p.fingerprint = b.fingerprint AND b.fingerprint != ''
+       ORDER BY b.id DESC LIMIT 25`
+    )
+      .all<{
+        rail: string;
+        endpoint: string;
+        caller_hash: string;
+        fingerprint: string;
+        matched: number;
+        tokens_saved: number;
+        latency_ms: number;
+        meta: string;
+        created_at: number;
+        ecosystem: string | null;
+        package_name: string | null;
+        error_code: string | null;
+        slug: string | null;
+      }>()
+      .catch(() => ({ results: [] })),
+    env.DB.prepare(
+      `SELECT ecosystem, slug, fingerprint, package_name, error_code, fix_summary, lifecycle, hit_count, feedback_pos, feedback_neg
+       FROM error_patches WHERE verified = 1 ORDER BY hit_count DESC, feedback_pos DESC, id ASC LIMIT 10`
+    )
+      .all<{
+        ecosystem: string;
+        slug: string;
+        fingerprint: string;
+        package_name: string;
+        error_code: string;
+        fix_summary: string;
+        lifecycle: string;
+        hit_count: number;
+        feedback_pos: number;
+        feedback_neg: number;
+      }>()
+      .catch(() => ({ results: [] })),
   ]);
 
-  const statusBadge = (ok: boolean, labelYes = "稼働中", labelNo = "未設定") =>
-    ok
-      ? `<span style="background:#dcfce7;color:#166534;padding:2px 8px;border-radius:999px;font-size:12px;font-weight:700;">${labelYes}</span>`
-      : `<span style="background:#fef3c7;color:#92400e;padding:2px 8px;border-radius:999px;font-size:12px;font-weight:700;">${labelNo}</span>`;
+  const badge = (tone: "ok" | "warn" | "neutral" | "danger" | "info", text: string) =>
+    `<span class="badge badge-${tone}">${escapeHtml(text)}</span>`;
+
+  const statusBadge = (ok: boolean, labelYes = "稼働中", labelNo = "未設定", neutralWhenFalse = false) =>
+    ok ? badge("ok", labelYes) : badge(neutralWhenFalse ? "neutral" : "warn", labelNo);
+
+  const safeHref = (rawUrl: string): string => {
+    const trimmed = String(rawUrl || "").trim();
+    return /^https?:\/\//i.test(trimmed) || trimmed.startsWith("/") ? escapeHtml(trimmed) : "";
+  };
 
   const stripeCheckoutReady = Boolean(env.STRIPE_SECRET_KEY || env.STRIPE_PAYMENT_LINK);
   const stripeWebhookReady = Boolean(env.STRIPE_WEBHOOK_SECRET);
@@ -679,18 +764,195 @@ export async function renderAdminDashboard(env: Env, issuedKey = ""): Promise<Re
     (railMap.get("apify")?.hits || 0) +
     (railMap.get("stripe_key")?.hits || 0) +
     (railMap.get("x402")?.hits || 0);
+  const totalSavedTokens = (railRows.results || []).reduce((acc, r) => acc + Number(r.saved || 0), 0);
+  const pendingQueueCount = (queueRows.results || []).filter((q) => q.status === "pending").length;
+  const verifiedPatchesCount = (lifecycleRows.results || [])
+    .filter((r) => r.verified === 1)
+    .reduce((acc, r) => acc + Number(r.cnt || 0), 0);
+  const promotedPatchesCount = (lifecycleRows.results || [])
+    .filter((r) => r.verified === 1 && r.lifecycle === "promoted")
+    .reduce((acc, r) => acc + Number(r.cnt || 0), 0);
 
-  const lifecycleHtml = (lifecycleRows.results || [])
-    .map(
-      (r) =>
-        `<tr><td><strong>${escapeHtml(r.lifecycle)}</strong> (verified=${r.verified})</td><td>${r.cnt}</td><td>${r.hits}</td></tr>`
-    )
+  const railInfo = (rail: string): { label: string; tone: "ok" | "warn" | "neutral" | "danger" | "info"; group: string } => {
+    switch (rail) {
+      case "rapidapi":
+        return { label: "RapidAPI Hub", tone: "ok", group: "paid" };
+      case "apify":
+        return { label: "Apify Store", tone: "ok", group: "paid" };
+      case "stripe_key":
+        return { label: "Stripe APIキー", tone: "ok", group: "paid" };
+      case "x402":
+        return { label: "x402 (USDC)", tone: "ok", group: "paid" };
+      case "free":
+        return { label: "無料お試し枠", tone: "info", group: "free" };
+      case "blocked_402":
+        return { label: "402 決済案内", tone: "warn", group: "funnel" };
+      case "checkout_start":
+        return { label: "購入画面へ遷移", tone: "info", group: "funnel" };
+      case "stripe_paid":
+        return { label: "Stripe 購入完了", tone: "ok", group: "funnel" };
+      default:
+        return { label: rail || "その他", tone: "neutral", group: "other" };
+    }
+  };
+
+  const endpointLabel = (ep: string): string => {
+    switch (ep) {
+      case "/v1/resolve":
+        return "エラー解決 (REST)";
+      case "/mcp":
+        return "MCP ツール呼出";
+      case "/v1/audit/dependencies":
+        return "依存一括監査";
+      case "/v1/tools/execute":
+        return "日本M2M検証ツール";
+      case "/v1/patches":
+        return "パッチ検索";
+      case "/v1/checkout/start":
+        return "決済ページ起動";
+      case "/v1/checkout/session":
+        return "決済セッション作成";
+      case "/webhook/stripe":
+        return "Stripe Webhook";
+      default:
+        return ep || "-";
+    }
+  };
+
+  const lifecycleLabel = (lc: string, verified: number): { label: string; tone: "ok" | "warn" | "neutral" | "danger" | "info"; desc: string } => {
+    if (verified === 0 || lc === "dormant") {
+      return { label: "淘汰・停止", tone: "danger", desc: "低評価や失敗が多いため配信停止中" };
+    }
+    if (lc === "promoted") {
+      return { label: "エース昇格済", tone: "ok", desc: "高ヒット・高評価で最優先ヒット対象" };
+    }
+    if (lc === "candidate") {
+      return { label: "昇格候補", tone: "info", desc: "実績蓄積中（あと数件の高評価で昇格）" };
+    }
+    return { label: "初期シード", tone: "neutral", desc: "標準登録済みパッチ" };
+  };
+
+  // 直近7日間 日別チャートHTML
+  const trendList = dailyTrendRows.results || [];
+  const maxTrendCalls = Math.max(1, ...trendList.map((d) => Number(d.total_calls || 0)));
+  const trendHtml = trendList.length
+    ? `<div class="trend-bars">${trendList
+        .map((d) => {
+          const total = Number(d.total_calls || 0);
+          const paid = Number(d.paid_hits || 0);
+          const free = Number(d.free_hits || 0);
+          const hPct = Math.max(6, Math.round((total / maxTrendCalls) * 100));
+          const paidPct = total > 0 ? Math.round((paid / total) * 100) : 0;
+          return `<div class="trend-col" title="${escapeHtml(d.day_jst)}: 合計 ${total}件（有料解決 ${paid} / 無料解決 ${free}）">
+            <div class="trend-num tabular">${total}</div>
+            <div class="trend-track">
+              <div class="trend-fill" style="height:${hPct}%;">
+                ${paidPct > 0 ? `<div class="trend-paid" style="height:${paidPct}%;"></div>` : ""}
+              </div>
+            </div>
+            <div class="trend-day tabular">${escapeHtml(d.day_jst)}</div>
+          </div>`;
+        })
+        .join("")}</div>`
+    : `<div class="empty-state">直近7日間のアクセスデータはまだありません。AIエージェントからの呼び出しが発生すると日別推移が表示されます。</div>`;
+
+  // 直近の他AI利用アクティビティHTML
+  const recentEvents = recentEventsRows.results || [];
+  const activityHtml = recentEvents
+    .map((ev) => {
+      const rInfo = railInfo(ev.rail);
+      const isHit = ev.matched === 1;
+      const category =
+        rInfo.group === "paid"
+          ? "paid"
+          : rInfo.group === "free"
+            ? "free"
+            : "funnel";
+      const resultBadge = isHit
+        ? badge("ok", "解決成功")
+        : ev.rail === "blocked_402"
+          ? badge("warn", "決済案内")
+          : ev.rail === "checkout_start" || ev.rail === "stripe_paid"
+            ? badge("info", "決済イベント")
+            : badge("neutral", "未解決・登録");
+
+      let targetDesc = "-";
+      if (ev.package_name) {
+        const slugOrFp = ev.slug || ev.fingerprint;
+        const fixUrl = safeHref(`/fixes/${encodeURIComponent(ev.ecosystem || "node")}/${encodeURIComponent(slugOrFp)}`);
+        const label = `[${ev.package_name}] ${ev.error_code || "fix"}`;
+        targetDesc = fixUrl
+          ? `<a href="${fixUrl}" target="_blank" class="mono-link">${escapeHtml(label)}</a>`
+          : escapeHtml(label);
+      } else if (ev.meta) {
+        targetDesc = `<span class="sub-text">${escapeHtml(ev.meta.slice(0, 48))}</span>`;
+      } else if (ev.tokens_saved > 0) {
+        targetDesc = `<span class="sub-text">節約 ${Number(ev.tokens_saved).toLocaleString()} tok</span>`;
+      }
+
+      return `<tr class="activity-row" data-cat="${category}" data-hit="${isHit ? "1" : "0"}" data-search="${escapeHtml(
+        `${ev.rail} ${ev.endpoint} ${ev.package_name || ""} ${ev.error_code || ""} ${ev.caller_hash || ""}`.toLowerCase()
+      )}">
+        <td class="tabular nowrap">${formatJst(ev.created_at)}</td>
+        <td>${badge(rInfo.tone, rInfo.label)}</td>
+        <td><strong>${escapeHtml(endpointLabel(ev.endpoint))}</strong><div class="sub-text mono">${escapeHtml(ev.endpoint)}</div></td>
+        <td>${resultBadge}</td>
+        <td>${targetDesc}</td>
+        <td class="tabular">${ev.latency_ms ? `${ev.latency_ms}ms` : "-"}</td>
+        <td class="mono sub-text">${escapeHtml(ev.caller_hash ? ev.caller_hash.slice(0, 10) : "-")}</td>
+      </tr>`;
+    })
     .join("");
 
+  // 人気パッチTOP 10
+  const topPatchesHtml = (topPatchesRows.results || [])
+    .map((p, idx) => {
+      const lc = lifecycleLabel(p.lifecycle, 1);
+      const slugOrFp = p.slug || p.fingerprint;
+      const href = safeHref(`/fixes/${encodeURIComponent(p.ecosystem)}/${encodeURIComponent(slugOrFp)}`);
+      return `<tr>
+        <td class="tabular"><strong>#${idx + 1}</strong></td>
+        <td>
+          ${badge("neutral", p.ecosystem)}
+          <strong>${escapeHtml(p.package_name)}</strong>
+          ${p.error_code ? `<code class="code-pill">${escapeHtml(p.error_code)}</code>` : ""}
+          <div class="sub-text">${escapeHtml(p.fix_summary.slice(0, 72))}</div>
+        </td>
+        <td>${badge(lc.tone, lc.label)}</td>
+        <td class="tabular"><strong>${Number(p.hit_count || 0).toLocaleString()}</strong> 回</td>
+        <td class="tabular">👍 ${p.feedback_pos || 0} / 👎 ${p.feedback_neg || 0}</td>
+        <td>${href ? `<a href="${href}" target="_blank" class="link-btn">詳細 ↗</a>` : "-"}</td>
+      </tr>`;
+    })
+    .join("");
+
+  const maxRailCalls = Math.max(1, ...(railRows.results || []).map((r) => Number(r.calls || 0)));
   const railHtml = (railRows.results || [])
-    .map(
-      (r) => `<tr><td><strong>${escapeHtml(r.rail)}</strong></td><td>${r.calls}</td><td>${r.hits}</td><td>${r.saved.toLocaleString()}</td></tr>`
-    )
+    .map((r) => {
+      const info = railInfo(r.rail);
+      const pct = Math.max(4, Math.round((Number(r.calls || 0) / maxRailCalls) * 100));
+      const hitRate = r.calls > 0 ? `${Math.round(((r.hits || 0) / r.calls) * 100)}%` : "0%";
+      return `<tr>
+        <td>${badge(info.tone, info.label)}<div class="sub-text mono">${escapeHtml(r.rail)}</div></td>
+        <td class="tabular">
+          <strong>${Number(r.calls || 0).toLocaleString()}</strong>
+          <div class="bar-track"><div class="bar-fill" style="width:${pct}%;"></div></div>
+        </td>
+        <td class="tabular">${Number(r.hits || 0).toLocaleString()} (${hitRate})</td>
+        <td class="tabular">${Number(r.saved || 0).toLocaleString()} tok</td>
+      </tr>`;
+    })
+    .join("");
+
+  const lifecycleHtml = (lifecycleRows.results || [])
+    .map((r) => {
+      const lc = lifecycleLabel(r.lifecycle, r.verified);
+      return `<tr>
+        <td>${badge(lc.tone, lc.label)}<div class="sub-text">${escapeHtml(lc.desc)}</div></td>
+        <td class="tabular"><strong>${Number(r.cnt || 0).toLocaleString()}</strong> 件</td>
+        <td class="tabular">${Number(r.hits || 0).toLocaleString()} 回</td>
+      </tr>`;
+    })
     .join("");
 
   const abStats: Record<string, { exposures: number; starts: number; paid: number }> = {
@@ -707,50 +969,68 @@ export async function renderAdminDashboard(env: Env, issuedKey = ""): Promise<Re
       else if (row.rail === "stripe_paid") abStats[m.variant].paid++;
     } catch {}
   }
+  const abLabels: Record<string, string> = {
+    roi_first: "コスト節約額強調 (roi_first)",
+    credits_first: "買い切りパック強調 (credits_first)",
+    pay_as_you_go: "従量課金強調 (pay_as_you_go)",
+  };
   const abHtml = Object.entries(abStats)
     .map(([v, s]) => {
       const rate = s.exposures > 0 ? `${((s.starts / s.exposures) * 100).toFixed(1)}%` : "-";
-      return `<tr><td><code>${escapeHtml(v)}</code></td><td>${s.exposures}</td><td>${s.starts}</td><td>${s.paid}</td><td>${rate}</td></tr>`;
+      return `<tr>
+        <td><strong>${escapeHtml(abLabels[v] || v)}</strong></td>
+        <td class="tabular">${s.exposures}</td>
+        <td class="tabular">${s.starts}</td>
+        <td class="tabular">${s.paid}</td>
+        <td class="tabular"><strong>${rate}</strong></td>
+      </tr>`;
     })
     .join("");
 
   const watchHtml = (watchRows.results || [])
     .map(
       (w) => `<tr>
-        <td><code>${escapeHtml(w.repo)}</code></td>
-        <td>${escapeHtml(w.ecosystem)} / ${escapeHtml(w.pkg)}</td>
-        <td>${escapeHtml(w.source)}</td>
-        <td>+${w.patches_inserted} / hit:${w.hit_yield} / fail:${w.fail_streak}</td>
-        <td>${statusBadge(w.active === 1, "監視中", "淘汰済")}</td>
+        <td><code class="code-pill">${escapeHtml(w.repo)}</code></td>
+        <td>${badge("neutral", w.ecosystem)} ${escapeHtml(w.pkg)}</td>
+        <td class="sub-text">${escapeHtml(w.source)}</td>
+        <td class="tabular">+${w.patches_inserted} / hit:${w.hit_yield} / fail:${w.fail_streak}</td>
+        <td>${statusBadge(w.active === 1, "監視中", "淘汰済", true)}</td>
       </tr>`
     )
     .join("");
 
   const strategyHtml = (strategyRows.results || [])
-    .map(
-      (s) => `<tr>
-        <td>${formatJst(s.created_at)}</td>
-        <td>${escapeHtml(s.action_type)}</td>
-        <td>${escapeHtml(s.hypothesis.slice(0, 110))}</td>
-        <td>${escapeHtml(s.status)}${s.pr_or_issue_url ? ` (<a href="${escapeHtml(s.pr_or_issue_url)}" target="_blank">Link</a>)` : ""}</td>
-      </tr>`
-    )
+    .map((s) => {
+      const linkHref = s.pr_or_issue_url ? safeHref(s.pr_or_issue_url) : "";
+      const stTone = s.status === "applied" ? "ok" : s.status === "rejected" ? "danger" : "info";
+      return `<tr>
+        <td class="tabular nowrap">${formatJst(s.created_at)}</td>
+        <td>${badge("neutral", s.action_type)}</td>
+        <td>${escapeHtml(s.hypothesis.slice(0, 120))}</td>
+        <td>${badge(stTone, s.status)}${linkHref ? ` <a href="${linkHref}" target="_blank" class="link-btn">詳細 ↗</a>` : ""}</td>
+      </tr>`;
+    })
     .join("");
 
   const keysHtml = (keyRows.results || [])
     .map((k) => {
       const masked = `${k.api_key.slice(0, 12)}…${k.api_key.slice(-4)}`;
-      return `<tr>
-        <td><code>${escapeHtml(masked)}</code><br><span style="color:#64748b;font-size:11px;">${escapeHtml(k.owner_email || "direct/manual")}</span></td>
-        <td><strong>${escapeHtml(k.plan)}</strong></td>
-        <td>${k.usage_count} / ${k.monthly_limit.toLocaleString()}</td>
-        <td>${statusBadge(k.active === 1, "有効", "停止")}</td>
-        <td>${formatJst(k.created_at)}</td>
+      const limitNum = Math.max(1, Number(k.monthly_limit || 1));
+      const usagePct = Math.min(100, Math.round((Number(k.usage_count || 0) / limitNum) * 100));
+      return `<tr class="key-row" data-search="${escapeHtml(`${masked} ${k.owner_email || ""} ${k.plan}`.toLowerCase())}">
+        <td><code class="code-pill">${escapeHtml(masked)}</code><div class="sub-text">${escapeHtml(k.owner_email || "直販/手動発行")}</div></td>
+        <td>${badge(k.plan === "credits" ? "info" : "neutral", k.plan)}</td>
+        <td class="tabular">
+          ${Number(k.usage_count || 0).toLocaleString()} / ${limitNum.toLocaleString()} (${usagePct}%)
+          <div class="bar-track"><div class="bar-fill" style="width:${Math.max(2, usagePct)}%;"></div></div>
+        </td>
+        <td>${statusBadge(k.active === 1, "有効", "停止中")}</td>
+        <td class="tabular nowrap">${formatJst(k.created_at)}</td>
         <td>
-          <form method="POST" action="/admin/keys/toggle" style="margin:0;">
+          <form method="POST" action="/admin/keys/toggle" class="inline-form" onsubmit="return confirm('このAPIキーの有効/停止を切り替えますか？');">
             <input type="hidden" name="api_key" value="${escapeHtml(k.api_key)}">
             <input type="hidden" name="active" value="${k.active === 1 ? "0" : "1"}">
-            <button type="submit" style="padding:4px 8px;font-size:11px;background:${k.active === 1 ? "#dc2626" : "#16a34a"};">${k.active === 1 ? "停止" : "再開"}</button>
+            <button type="submit" class="btn-sm ${k.active === 1 ? "btn-danger" : "btn-ok"}">${k.active === 1 ? "停止する" : "再開する"}</button>
           </form>
         </td>
       </tr>`;
@@ -761,161 +1041,722 @@ export async function renderAdminDashboard(env: Env, issuedKey = ""): Promise<Re
     .map((r) => {
       const usdc = (Number(r.amount_atomic || 0) / 1_000_000).toFixed(4);
       return `<tr>
-        <td><code>${escapeHtml(r.payer.slice(0, 18))}</code></td>
-        <td>\$${usdc} USDC</td>
-        <td>${escapeHtml(r.network)}</td>
-        <td><code>${escapeHtml(r.tx_hash ? r.tx_hash.slice(0, 16) + "…" : "-")}</code></td>
-        <td>${formatJst(r.created_at)}</td>
+        <td><code class="code-pill">${escapeHtml(r.payer.slice(0, 18))}</code></td>
+        <td class="tabular"><strong>\$${usdc} USDC</strong></td>
+        <td>${badge("info", r.network)}</td>
+        <td><code class="code-pill">${escapeHtml(r.tx_hash ? r.tx_hash.slice(0, 16) + "…" : "-")}</code></td>
+        <td class="tabular nowrap">${formatJst(r.created_at)}</td>
       </tr>`;
     })
     .join("");
 
   const queueHtml = (queueRows.results || [])
-    .map(
-      (q) => `<tr>
-        <td><strong>${q.demand_count}</strong> (u:${q.unique_callers || 1})</td>
-        <td>${escapeHtml(q.status)} (try:${q.attempt_count || 0})</td>
-        <td>${escapeHtml(q.ecosystem)} / ${escapeHtml(q.package_name)}</td>
-        <td style="font-size:12px;">${escapeHtml(q.normalized_error.slice(0, 110))}</td>
-        <td>${formatJst(q.last_seen_at)}</td>
-      </tr>`
-    )
+    .map((q) => {
+      const stTone = q.status === "resolved" ? "ok" : q.status === "ignored" ? "neutral" : "warn";
+      const stLabel = q.status === "resolved" ? "解決済み" : q.status === "ignored" ? "保留停止" : "生成待ち";
+      return `<tr class="queue-row" data-search="${escapeHtml(`${q.ecosystem} ${q.package_name} ${q.normalized_error} ${q.status}`.toLowerCase())}">
+        <td class="tabular"><strong>${q.demand_count}</strong>回 <span class="sub-text">(${q.unique_callers || 1}名)</span></td>
+        <td>${badge(stTone, stLabel)} <span class="sub-text tabular">試行${q.attempt_count || 0}</span></td>
+        <td>${badge("neutral", q.ecosystem)} <strong>${escapeHtml(q.package_name)}</strong></td>
+        <td class="mono sub-text">${escapeHtml(q.normalized_error.slice(0, 100))}</td>
+        <td class="tabular nowrap">${formatJst(q.last_seen_at)}</td>
+      </tr>`;
+    })
     .join("");
 
   const logHtml = (logRows.results || [])
     .map(
-      (l) => `<tr><td>${formatJst(l.created_at)}</td><td>${escapeHtml(l.source)}</td><td>+${l.inserted_count} / Q:${l.resolved_queue_count}</td><td style="font-size:12px;">${escapeHtml(l.note)}</td></tr>`
+      (l) => `<tr>
+        <td class="tabular nowrap">${formatJst(l.created_at)}</td>
+        <td>${badge("neutral", l.source)}</td>
+        <td class="tabular">追加 <strong>+${l.inserted_count}</strong> / キュー解決 <strong>${l.resolved_queue_count}</strong></td>
+        <td class="sub-text">${escapeHtml(l.note)}</td>
+      </tr>`
     )
     .join("");
 
-  const html = `<!doctype html><html lang="ja"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-  <title>ErrorTax Oracle 管理画面</title>
-  <style>
-    body{font-family:system-ui,sans-serif;background:#f8fafc;color:#0f172a;margin:0;padding:20px;}
-    .wrap{max-width:1100px;margin:0 auto;}
-    .card{background:#fff;border:1px solid #e2e8f0;border-radius:10px;padding:18px;margin-bottom:16px;overflow-x:auto;}
-    .kpi{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:10px;margin-bottom:16px;}
-    .kpi .box{background:#fff;border:1px solid #e2e8f0;border-radius:10px;padding:14px;}
-    .kpi .num{font-size:22px;font-weight:800;color:#2563eb;}
-    table{width:100%;border-collapse:collapse;font-size:13px;}
-    th,td{text-align:left;padding:8px;border-bottom:1px solid #e2e8f0;}
-    input,select{padding:7px 10px;border:1px solid #cbd5e1;border-radius:6px;font-size:13px;}
-    button,.btn{background:#2563eb;color:#fff;border:0;border-radius:6px;padding:8px 14px;font-weight:700;cursor:pointer;text-decoration:none;font-size:13px;}
-  </style></head>
-  <body><div class="wrap">
-    <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;margin-bottom:16px;">
-      <h1 style="margin:0;font-size:21px;">ErrorTax Oracle 無人稼働＆収益モニター（パッチ総数: ${patchCnt?.cnt || 0}）</h1>
-      <div style="display:flex;gap:8px;flex-wrap:wrap;">
-        <a href="/" class="btn" style="background:#334155;">公開ページ</a>
-        <a href="/api/v1/catalog" class="btn" style="background:#475569;">Catalog JSON</a>
-        <a href="/sitemap.xml" class="btn" style="background:#0f766e;">Sitemap</a>
-        <form method="POST" action="/admin/harvest" style="margin:0;"><button type="submit">今すぐ無人採取＆淘汰を実行</button></form>
+  const noticeTextMap: Record<string, string> = {
+    config_saved: "設定（日次無料枠・CTAバリアント）を保存しました。",
+    harvest_ok: `無人採取＆進化淘汰を実行しました${detail ? `（${detail}）` : ""}。`,
+    key_toggled: "APIキーのステータスを更新しました。",
+  };
+  const noticeMsg = notice && noticeTextMap[notice] ? noticeTextMap[notice] : "";
+
+  const html = `<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>${escapeHtml(env.ORACLE_NAME || "ErrorTax Oracle")} 管理コンソール</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500&family=Noto+Sans+JP:wght@400;500;700;800&display=swap" rel="stylesheet">
+<style>
+  :root {
+    --bg: #f4f6f8;
+    --surface: #ffffff;
+    --surface-sub: #f8fafc;
+    --border: #e2e8f0;
+    --border-strong: #cbd5e1;
+    --text: #0f172a;
+    --text-sub: #475569;
+    --text-muted: #64748b;
+    --accent: #2563eb;
+    --accent-hover: #1d4ed8;
+    --ok-bg: #ecfdf5;
+    --ok-fg: #065f46;
+    --ok-bd: #a7f3d0;
+    --warn-bg: #fffbeb;
+    --warn-fg: #92400e;
+    --warn-bd: #fde68a;
+    --danger-bg: #fef2f2;
+    --danger-fg: #991b1b;
+    --danger-bd: #fecaca;
+    --info-bg: #eff6ff;
+    --info-fg: #1e40af;
+    --info-bd: #bfdbfe;
+    --neutral-bg: #f1f5f9;
+    --neutral-fg: #475569;
+    --neutral-bd: #e2e8f0;
+  }
+  * { box-sizing: border-box; }
+  body {
+    font-family: "Inter", "Noto Sans JP", system-ui, -apple-system, sans-serif;
+    background: var(--bg);
+    color: var(--text);
+    margin: 0;
+    line-height: 1.55;
+    -webkit-font-smoothing: antialiased;
+  }
+  .topbar {
+    position: sticky;
+    top: 0;
+    z-index: 30;
+    background: rgba(255, 255, 255, 0.94);
+    backdrop-filter: blur(8px);
+    border-bottom: 1px solid var(--border);
+  }
+  .topbar-inner {
+    max-width: 1200px;
+    margin: 0 auto;
+    padding: 12px 20px;
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 12px;
+    flex-wrap: wrap;
+  }
+  .brand { display: flex; align-items: center; gap: 10px; }
+  .brand-title { font-size: 17px; font-weight: 800; letter-spacing: -0.02em; margin: 0; }
+  .brand-sub { font-size: 12px; color: var(--text-muted); }
+  .actions { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+  .nav-tabs {
+    max-width: 1200px;
+    margin: 0 auto;
+    padding: 0 20px;
+    display: flex;
+    gap: 6px;
+    overflow-x: auto;
+    border-top: 1px solid #f1f5f9;
+  }
+  .tab-btn {
+    background: transparent;
+    color: var(--text-sub);
+    border: 0;
+    border-bottom: 2px solid transparent;
+    padding: 10px 14px;
+    font-size: 13px;
+    font-weight: 600;
+    cursor: pointer;
+    white-space: nowrap;
+    border-radius: 0;
+    transition: color 0.15s, border-color 0.15s;
+  }
+  .tab-btn:hover { color: var(--text); background: transparent; }
+  .tab-btn.active { color: var(--accent); border-bottom-color: var(--accent); }
+  .wrap { max-width: 1200px; margin: 0 auto; padding: 20px 20px 60px; }
+  .alert {
+    padding: 12px 16px;
+    border-radius: 10px;
+    margin-bottom: 16px;
+    font-size: 13.5px;
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 12px;
+    flex-wrap: wrap;
+  }
+  .alert-ok { background: var(--ok-bg); border: 1px solid var(--ok-bd); color: var(--ok-fg); }
+  .alert-info { background: var(--info-bg); border: 1px solid var(--info-bd); color: var(--info-fg); }
+  .kpi-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(230px, 1fr));
+    gap: 14px;
+    margin-bottom: 18px;
+  }
+  .kpi-card {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 16px 18px;
+    box-shadow: 0 1px 2px rgba(15, 23, 42, 0.03);
+  }
+  .kpi-label { font-size: 12px; font-weight: 600; color: var(--text-muted); margin-bottom: 6px; }
+  .kpi-val { font-size: 24px; font-weight: 800; letter-spacing: -0.02em; color: var(--text); font-variant-numeric: tabular-nums; }
+  .kpi-val.accent { color: var(--accent); }
+  .kpi-foot { font-size: 12px; color: var(--text-sub); margin-top: 6px; }
+  .two-col { display: grid; grid-template-columns: 1.25fr 1fr; gap: 16px; margin-bottom: 16px; }
+  @media (max-width: 900px) { .two-col { grid-template-columns: 1fr; } }
+  .card {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 18px 20px;
+    margin-bottom: 16px;
+    box-shadow: 0 1px 2px rgba(15, 23, 42, 0.03);
+    overflow-x: auto;
+  }
+  .card-head {
+    display: flex;
+    justify-content: space-between;
+    align-items: flex-start;
+    gap: 12px;
+    flex-wrap: wrap;
+    margin-bottom: 12px;
+  }
+  .card-title { font-size: 15.5px; font-weight: 700; margin: 0; color: var(--text); }
+  .card-desc { font-size: 12.5px; color: var(--text-muted); margin: 2px 0 0; }
+  .toolbar { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin-bottom: 12px; }
+  .pill-btn {
+    background: var(--neutral-bg);
+    color: var(--text-sub);
+    border: 1px solid var(--border);
+    border-radius: 999px;
+    padding: 5px 12px;
+    font-size: 12px;
+    font-weight: 600;
+    cursor: pointer;
+  }
+  .pill-btn.active { background: var(--accent); color: #fff; border-color: var(--accent); }
+  .search-input {
+    padding: 6px 11px;
+    border: 1px solid var(--border-strong);
+    border-radius: 8px;
+    font-size: 12.5px;
+    min-width: 190px;
+    background: var(--surface);
+    color: var(--text);
+  }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  th {
+    text-align: left;
+    padding: 8px 10px;
+    font-size: 11.5px;
+    font-weight: 700;
+    color: var(--text-muted);
+    background: var(--surface-sub);
+    border-bottom: 1px solid var(--border);
+    white-space: nowrap;
+  }
+  td { padding: 10px; border-bottom: 1px solid #f1f5f9; vertical-align: top; }
+  tr:last-child td { border-bottom: 0; }
+  tbody tr:hover { background: #f8fafc; }
+  .badge {
+    display: inline-block;
+    padding: 2px 8px;
+    border-radius: 999px;
+    font-size: 11.5px;
+    font-weight: 700;
+    border: 1px solid transparent;
+    white-space: nowrap;
+  }
+  .badge-ok { background: var(--ok-bg); color: var(--ok-fg); border-color: var(--ok-bd); }
+  .badge-warn { background: var(--warn-bg); color: var(--warn-fg); border-color: var(--warn-bd); }
+  .badge-danger { background: var(--danger-bg); color: var(--danger-fg); border-color: var(--danger-bd); }
+  .badge-info { background: var(--info-bg); color: var(--info-fg); border-color: var(--info-bd); }
+  .badge-neutral { background: var(--neutral-bg); color: var(--neutral-fg); border-color: var(--neutral-bd); }
+  .sub-text { font-size: 11.5px; color: var(--text-muted); margin-top: 2px; }
+  .mono { font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace; }
+  .code-pill {
+    font-family: "JetBrains Mono", ui-monospace, monospace;
+    background: #f1f5f9;
+    padding: 2px 6px;
+    border-radius: 5px;
+    font-size: 11.5px;
+    color: #0f172a;
+  }
+  .tabular { font-variant-numeric: tabular-nums; }
+  .nowrap { white-space: nowrap; }
+  .mono-link, .link-btn { color: var(--accent); text-decoration: none; font-weight: 600; font-size: 12.5px; }
+  .mono-link:hover, .link-btn:hover { text-decoration: underline; }
+  .btn, button.btn-primary {
+    background: var(--accent);
+    color: #fff;
+    border: 0;
+    border-radius: 8px;
+    padding: 8px 14px;
+    font-size: 12.5px;
+    font-weight: 700;
+    cursor: pointer;
+    text-decoration: none;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .btn:hover, button.btn-primary:hover { background: var(--accent-hover); }
+  .btn-ghost {
+    background: var(--surface);
+    color: var(--text-sub);
+    border: 1px solid var(--border-strong);
+    border-radius: 8px;
+    padding: 7px 12px;
+    font-size: 12.5px;
+    font-weight: 600;
+    cursor: pointer;
+    text-decoration: none;
+  }
+  .btn-ghost:hover { background: var(--surface-sub); color: var(--text); }
+  .btn-sm { padding: 4px 10px; font-size: 11.5px; border-radius: 6px; border: 0; color: #fff; font-weight: 700; cursor: pointer; }
+  .btn-danger { background: #dc2626; }
+  .btn-ok { background: #059669; }
+  .inline-form { margin: 0; display: inline; }
+  .form-row { display: flex; gap: 10px; flex-wrap: wrap; align-items: flex-end; margin-bottom: 14px; }
+  .field { display: flex; flex-direction: column; gap: 4px; font-size: 12px; font-weight: 600; color: var(--text-sub); }
+  .field input, .field select {
+    padding: 7px 10px;
+    border: 1px solid var(--border-strong);
+    border-radius: 8px;
+    font-size: 13px;
+    background: var(--surface);
+    color: var(--text);
+  }
+  .bar-track { width: 100%; max-width: 150px; height: 6px; background: #e2e8f0; border-radius: 999px; margin-top: 4px; overflow: hidden; }
+  .bar-fill { height: 100%; background: var(--accent); border-radius: 999px; }
+  .trend-bars { display: flex; align-items: flex-end; gap: 10px; height: 155px; padding: 10px 4px 4px; }
+  .trend-col { flex: 1; display: flex; flex-direction: column; align-items: center; height: 100%; min-width: 34px; }
+  .trend-num { font-size: 11px; font-weight: 700; color: var(--text-sub); margin-bottom: 4px; }
+  .trend-track { flex: 1; width: 100%; max-width: 36px; background: #f1f5f9; border-radius: 6px; display: flex; align-items: flex-end; overflow: hidden; }
+  .trend-fill { width: 100%; background: #93c5fd; border-radius: 6px 6px 0 0; display: flex; align-items: flex-end; transition: height 0.2s; }
+  .trend-paid { width: 100%; background: #059669; }
+  .trend-day { font-size: 11px; color: var(--text-muted); margin-top: 6px; }
+  .legend { display: flex; gap: 14px; font-size: 11.5px; color: var(--text-sub); }
+  .dot { display: inline-block; width: 9px; height: 9px; border-radius: 2px; margin-right: 4px; }
+  .empty-state { padding: 20px; text-align: center; color: var(--text-muted); font-size: 13px; background: var(--surface-sub); border-radius: 8px; }
+  .panel.hidden { display: none; }
+</style>
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="brand">
+        <div>
+          <h1 class="brand-title">ErrorTax Oracle 管理コンソール</h1>
+          <div class="brand-sub">登録パッチ総数 ${patchCnt?.cnt || 0} 件（検証済み ${verifiedPatchesCount} / 昇格 ${promotedPatchesCount}） · 日次無料枠 ${runtimeCfg.freeDailyQuota}回</div>
+        </div>
+      </div>
+      <div class="actions">
+        <a href="/" class="btn-ghost" target="_blank">公開サイト ↗</a>
+        <a href="/api/v1/catalog" class="btn-ghost" target="_blank">Catalog JSON</a>
+        <form method="POST" action="/admin/harvest" class="inline-form" onsubmit="var b=this.querySelector('button');b.disabled=true;b.textContent='実行中…';">
+          <button type="submit" class="btn-primary">今すぐ無人採取＆淘汰を実行</button>
+        </form>
+        <form method="POST" action="/admin/logout" class="inline-form">
+          <button type="submit" class="btn-ghost">ログアウト</button>
+        </form>
       </div>
     </div>
+    <nav class="nav-tabs" aria-label="管理画面セクション">
+      <button type="button" class="tab-btn active" data-tab="overview">📊 利用状況・収益</button>
+      <button type="button" class="tab-btn" data-tab="rails">💳 課金レール・APIキー</button>
+      <button type="button" class="tab-btn" data-tab="evolution">🤖 自律採取・AI戦略</button>
+      <button type="button" class="tab-btn" data-tab="all">📋 すべて表示</button>
+    </nav>
+  </header>
 
+  <main class="wrap">
+    ${
+      noticeMsg
+        ? `<div class="alert alert-ok"><span>✅ ${escapeHtml(noticeMsg)}</span></div>`
+        : ""
+    }
     ${
       issuedKey
-        ? `<div class="card" style="background:#dcfce7;border-color:#16a34a;">
-             <strong style="color:#166534;">新しい API キーを発行しました（今すぐコピーしてください）：</strong><br>
-             <code style="font-size:15px;font-weight:700;">${escapeHtml(issuedKey)}</code>
+        ? `<div class="alert alert-ok">
+             <div>
+               <strong>新しいAPIキーを発行しました（今すぐ安全な場所に保存してください）</strong><br>
+               <code id="issued-key-val" class="code-pill" style="font-size:14px;background:#fff;">${escapeHtml(issuedKey)}</code>
+             </div>
+             <button type="button" id="copy-issued-btn" class="btn-primary">キーをコピー</button>
            </div>`
         : ""
     }
 
-    <div class="kpi">
-      <div class="box"><div style="font-size:12px;color:#64748b;">有効 Stripe キー</div><div class="num">Pro ${activeProKeys} / Pack ${activeCreditKeys}</div></div>
-      <div class="box"><div style="font-size:12px;color:#64748b;">x402 着金累計</div><div class="num">\$${x402TotalUsdc.toFixed(2)}</div></div>
-      <div class="box"><div style="font-size:12px;color:#64748b;">有料解決コール数</div><div class="num">${paidHits} 回</div><div style="font-size:11px;color:#64748b;">従量換算約 \$${(paidHits * pricePerCall).toFixed(2)}</div></div>
-      <div class="box"><div style="font-size:12px;color:#64748b;">402 → 決済開始率</div><div class="num">${blocked402Calls} → ${checkoutStartCalls}</div><div style="font-size:11px;color:#64748b;">CVR ${checkoutCvr} / Stripe成約 ${stripePaidCalls}</div></div>
-    </div>
+    <!-- KPI サマリー -->
+    <section class="kpi-grid">
+      <div class="kpi-card">
+        <div class="kpi-label">有料解決コール（累計 / 直近24h）</div>
+        <div class="kpi-val accent">${paidHits.toLocaleString()} 回</div>
+        <div class="kpi-foot">従量換算約 \$${(paidHits * pricePerCall).toFixed(2)} · 24h増分 +${stats24h?.paid_hits_24h || 0}回</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-label">他AIの実利用（直近24時間）</div>
+        <div class="kpi-val">${(stats24h?.calls_24h || 0).toLocaleString()} 回</div>
+        <div class="kpi-foot">解決成功 ${stats24h?.hits_24h || 0}回 · 利用者数 ${stats24h?.callers_24h || 0}件 · x402 \$${x402TotalUsdc.toFixed(2)}</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-label">402案内 → 購入転換</div>
+        <div class="kpi-val">${blocked402Calls} → ${checkoutStartCalls}</div>
+        <div class="kpi-foot">遷移率 ${checkoutCvr} · Stripe成約 ${stripePaidCalls}件（有効キー Pro ${activeProKeys} / Pack ${activeCreditKeys}）</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-label">節約LLMトークン総数 &amp; 資産</div>
+        <div class="kpi-val">${totalSavedTokens.toLocaleString()}</div>
+        <div class="kpi-foot">検証パッチ ${verifiedPatchesCount}件 · 未解決キュー待ち ${pendingQueueCount}件</div>
+      </div>
+    </section>
 
-    <div class="card">
-      <h2 style="margin-top:0;font-size:16px;">自律収益チューニング＆A/B実験状況</h2>
-      <form method="POST" action="/admin/config" style="display:flex;gap:10px;flex-wrap:wrap;align-items:center;margin-bottom:12px;">
-        <label style="font-size:13px;">日次無料枠 (1-20):
-          <input name="free_daily_quota" type="number" min="1" max="20" value="${runtimeCfg.freeDailyQuota}" style="width:70px;">
-        </label>
-        <label style="font-size:13px;">CTAバリアント:
-          <select name="cta_variant">
-            <option value="auto" ${runtimeCfg.ctaVariantSetting === "auto" ? "selected" : ""}>auto (A/B自動最適化)</option>
-            <option value="roi_first" ${runtimeCfg.ctaVariantSetting === "roi_first" ? "selected" : ""}>roi_first</option>
-            <option value="credits_first" ${runtimeCfg.ctaVariantSetting === "credits_first" ? "selected" : ""}>credits_first</option>
-            <option value="pay_as_you_go" ${runtimeCfg.ctaVariantSetting === "pay_as_you_go" ? "selected" : ""}>pay_as_you_go</option>
-          </select>
-        </label>
-        <button type="submit">設定反映</button>
-      </form>
-      <table><thead><tr><th>CTAバリアント</th><th>402表示</th><th>Checkout遷移</th><th>Stripe決済完了</th><th>遷移率</th></tr></thead>
-      <tbody>${abHtml}</tbody></table>
-    </div>
+    <!-- TAB 1: 利用状況・収益 -->
+    <section class="panel" data-panel="overview">
+      <div class="two-col">
+        <div class="card" style="margin-bottom:0;">
+          <div class="card-head">
+            <div>
+              <h2 class="card-title">過去7日間のアクセス推移</h2>
+              <p class="card-desc">API実行数の日別推移（濃い緑＝有料解決 / 水色＝無料枠・案内）</p>
+            </div>
+            <div class="legend">
+              <span><i class="dot" style="background:#059669;"></i>有料解決</span>
+              <span><i class="dot" style="background:#93c5fd;"></i>無料枠・その他</span>
+            </div>
+          </div>
+          ${trendHtml}
+        </div>
 
-    <div class="card">
-      <h2 style="margin-top:0;font-size:16px;">課金レール本番接続ステータス</h2>
-      <table>
-        <thead><tr><th>レール</th><th>用途・受取先</th><th>状態</th></tr></thead>
-        <tbody>
-          <tr><td><strong>Stripe Checkout（ゆうちょ直入金可）</strong></td><td>Pro月額 / 買い切りクレジットパック自動販売</td><td>${statusBadge(stripeCheckoutReady && stripeWebhookReady, "全自動稼働", stripeCheckoutReady ? "Webhook未設定" : "未設定")}</td></tr>
-          <tr><td><strong>Apify Store（Wise出金対応）</strong></td><td>AI開発者マーケット集客 (Pay-Per-Event)</td><td>${statusBadge(apifyReady, "接続済み", env.APIFY_PROXY_SECRET ? "Actor URL未記入" : "未設定")}</td></tr>
-          <tr><td><strong>x402（Base USDC 直決済）</strong></td><td>エージェントHTTP 402自律決済 (v1 &amp; v2)</td><td>${statusBadge(x402Ready, "稼働中", "ウォレット未設定")}</td></tr>
-          <tr><td><strong>RapidAPI Hub</strong></td><td>RESTカタログ検索窓口（PayPal経由）</td><td>${statusBadge(rapidReady, "接続済み", "シークレット/URL確認")}</td></tr>
-        </tbody>
-      </table>
-    </div>
+        <div class="card" style="margin-bottom:0;">
+          <div class="card-head">
+            <div>
+              <h2 class="card-title">課金レール別テレメトリ</h2>
+              <p class="card-desc">外部AIがどの経由（無料/有料/決済）で呼び出しているかの集計</p>
+            </div>
+          </div>
+          <table>
+            <thead><tr><th>利用区分</th><th>呼出数</th><th>解決ヒット</th><th>節約トークン</th></tr></thead>
+            <tbody>${railHtml || "<tr><td colspan='4' class='sub-text'>まだアクセス記録はありません。</td></tr>"}</tbody>
+          </table>
+        </div>
+      </div>
 
-    <div class="card">
-      <h2 style="margin-top:0;font-size:16px;">進化ライフサイクル（量産・昇格・淘汰状況）</h2>
-      <table><thead><tr><th>状態</th><th>パッチ数</th><th>累計ヒット</th></tr></thead>
-      <tbody>${lifecycleHtml || "<tr><td colspan='3'>データなし</td></tr>"}</tbody></table>
-    </div>
+      <div class="card">
+        <div class="card-head">
+          <div>
+            <h2 class="card-title">直近のAI利用アクティビティ（最新25件）</h2>
+            <p class="card-desc">いつ・どの経路（Apify/RapidAPI/Stripe/無料枠）からどの機能やパッチが使われたかをリアルタイムに確認できます</p>
+          </div>
+          <input id="activity-search" class="search-input" type="search" placeholder="パッケージ・経路・機能で検索…">
+        </div>
+        <div class="toolbar">
+          <button type="button" class="pill-btn active" data-filter="all">すべて</button>
+          <button type="button" class="pill-btn" data-filter="paid">有料レールのみ</button>
+          <button type="button" class="pill-btn" data-filter="free">無料枠のみ</button>
+          <button type="button" class="pill-btn" data-filter="hit">解決成功のみ</button>
+          <button type="button" class="pill-btn" data-filter="funnel">402・決済関連</button>
+        </div>
+        <table>
+          <thead><tr><th>日時(JST)</th><th>経由レール</th><th>使用機能</th><th>結果</th><th>対象パッチ / 詳細</th><th>応答速度</th><th>呼出元ID</th></tr></thead>
+          <tbody id="activity-body">${activityHtml || "<tr><td colspan='7' class='sub-text'>まだ呼び出しログはありません。</td></tr>"}</tbody>
+        </table>
+      </div>
 
-    <div class="card">
-      <h2 style="margin-top:0;font-size:16px;">課金レール別テレメトリ</h2>
-      <table><thead><tr><th>課金レール</th><th>コール数</th><th>解決ヒット</th><th>節約トークン総数</th></tr></thead>
-      <tbody>${railHtml || "<tr><td colspan='4'>まだアクセスはありません。</td></tr>"}</tbody></table>
-    </div>
+      <div class="card">
+        <div class="card-head">
+          <div>
+            <h2 class="card-title">よく解決されている人気パッチ TOP 10</h2>
+            <p class="card-desc">AIエージェントが実際につまずいて頻繁に引き当てているエラー回避パッチ</p>
+          </div>
+        </div>
+        <table>
+          <thead><tr><th>順位</th><th>対象エラー / パッケージ</th><th>進化段階</th><th>累計解決</th><th>評価</th><th>ページ</th></tr></thead>
+          <tbody>${topPatchesHtml || "<tr><td colspan='6' class='sub-text'>まだデータがありません。</td></tr>"}</tbody>
+        </table>
+      </div>
+    </section>
 
-    <div class="card">
-      <h2 style="margin-top:0;font-size:16px;">動的ターゲットOSS監視リスト（自動発見・自動淘汰）</h2>
-      <table><thead><tr><th>リポジトリ</th><th>エコシステム / パッケージ</th><th>追加経路</th><th>歩留まり (追加 / Hit / 失敗)</th><th>状態</th></tr></thead>
-      <tbody>${watchHtml || "<tr><td colspan='5'>初回Harvester実行時に自動初期化されます。</td></tr>"}</tbody></table>
-    </div>
+    <!-- TAB 2: 課金レール・APIキー -->
+    <section class="panel hidden" data-panel="rails">
+      <div class="card">
+        <div class="card-head">
+          <div>
+            <h2 class="card-title">課金レール本番接続ステータス</h2>
+            <p class="card-desc">Stripe・Apify・RapidAPI・x402 の接続状況（任意項目が未設定でも稼働中の他レールには影響しません）</p>
+          </div>
+        </div>
+        <table>
+          <thead><tr><th>レール名</th><th>役割・受取経路</th><th>現在の状態</th><th>補足</th></tr></thead>
+          <tbody>
+            <tr>
+              <td><strong>Stripe Checkout（ゆうちょ直入金可）</strong></td>
+              <td>Pro月額 / 買い切りクレジットパック直販</td>
+              <td>${statusBadge(stripeCheckoutReady && stripeWebhookReady, "全自動稼働", stripeCheckoutReady ? "Webhookシークレット未設定" : "未設定")}</td>
+              <td class="sub-text">${stripeCheckoutReady && stripeWebhookReady ? "決済完了時にAPIキーを自動発行します" : "STRIPE_WEBHOOK_SECRET を設定するとWebhook自動反映されます"}</td>
+            </tr>
+            <tr>
+              <td><strong>Apify Store（Wise出金対応）</strong></td>
+              <td>AI開発者マーケット集客 (Pay-Per-Event \$0.03)</td>
+              <td>${statusBadge(apifyReady, "接続済み", env.APIFY_PROXY_SECRET ? "Actor URL未設定" : "現状維持（未連動/保護中）", true)}</td>
+              <td class="sub-text">既存Actor側のシークレットを保護しつつ稼働中</td>
+            </tr>
+            <tr>
+              <td><strong>RapidAPI Hub</strong></td>
+              <td>REST APIマーケット窓口（PayPal経由）</td>
+              <td>${statusBadge(rapidReady, "接続済み", "シークレット任意未設定", true)}</td>
+              <td class="sub-text">RAPIDAPI_PROXY_SECRET を登録すると専用ヘッダを検証します</td>
+            </tr>
+            <tr>
+              <td><strong>x402（Base USDC 直決済）</strong></td>
+              <td>HTTP 402 自律決済プロトコル (v1 &amp; v2)</td>
+              <td>${statusBadge(x402Ready, "稼働中", "任意（ウォレット未設定）", true)}</td>
+              <td class="sub-text">${x402Ready ? "Base上のUSDC即時決済を受付中です" : "X402_PAY_TO_ADDRESS 設定時のみ有効化されます"}</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
 
-    <div class="card">
-      <h2 style="margin-top:0;font-size:16px;">AI Profit Strategist 自律改善ログ</h2>
-      <table><thead><tr><th>日時(JST)</th><th>アクション</th><th>仮説・根拠</th><th>状態</th></tr></thead>
-      <tbody>${strategyHtml || "<tr><td colspan='4'>まだAI改善ログはありません。</td></tr>"}</tbody></table>
-    </div>
+      <div class="card">
+        <div class="card-head">
+          <div>
+            <h2 class="card-title">自律収益チューニング &amp; A/B実験状況</h2>
+            <p class="card-desc">無料枠の上限と402ブロック時の案内文面（CTAバリアント）の転換率</p>
+          </div>
+        </div>
+        <form method="POST" action="/admin/config" class="form-row">
+          <label class="field">日次無料枠 (1〜20回)
+            <input name="free_daily_quota" type="number" min="1" max="20" value="${runtimeCfg.freeDailyQuota}" style="width:100px;">
+          </label>
+          <label class="field">402画面 CTAバリアント
+            <select name="cta_variant">
+              <option value="auto" ${runtimeCfg.ctaVariantSetting === "auto" ? "selected" : ""}>auto (A/B自動最適化)</option>
+              <option value="roi_first" ${runtimeCfg.ctaVariantSetting === "roi_first" ? "selected" : ""}>roi_first（コスト節約額を強調）</option>
+              <option value="credits_first" ${runtimeCfg.ctaVariantSetting === "credits_first" ? "selected" : ""}>credits_first（\$9買い切りパックを強調）</option>
+              <option value="pay_as_you_go" ${runtimeCfg.ctaVariantSetting === "pay_as_you_go" ? "selected" : ""}>pay_as_you_go（Apify/従量課金を強調）</option>
+            </select>
+          </label>
+          <button type="submit" class="btn-primary">設定を保存</button>
+        </form>
+        <table>
+          <thead><tr><th>CTAバリアント</th><th>402案内表示</th><th>Checkout遷移</th><th>決済完了</th><th>遷移率</th></tr></thead>
+          <tbody>${abHtml}</tbody>
+        </table>
+      </div>
 
-    <div class="card">
-      <h2 style="margin-top:0;font-size:16px;">API キー管理（Stripe自動発行・手動発行）</h2>
-      <form method="POST" action="/admin/keys/issue" style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:12px;">
-        <input name="owner_email" placeholder="顧客メモ/メール (任意)" style="flex:1;min-width:160px;">
-        <select name="plan"><option value="pro">Pro (30日更新)</option><option value="credits">Credits (買い切り)</option><option value="enterprise">Enterprise</option></select>
-        <input name="limit" type="number" value="50000" style="width:110px;">
-        <button type="submit">キー手動発行</button>
-      </form>
-      <table><thead><tr><th>APIキー / 顧客</th><th>プラン</th><th>利用数 / 上限</th><th>状態</th><th>発行日時</th><th>操作</th></tr></thead>
-      <tbody>${keysHtml || "<tr><td colspan='6'>発行済みキーはまだありません。</td></tr>"}</tbody></table>
-    </div>
+      <div class="card">
+        <div class="card-head">
+          <div>
+            <h2 class="card-title">API キー管理（Stripe自動発行・手動発行）</h2>
+            <p class="card-desc">発行済みキーの利用量確認・停止/再開・顧客向けキーの手動発行ができます</p>
+          </div>
+          <input id="key-search" class="search-input" type="search" placeholder="メール・プランで絞り込み…">
+        </div>
+        <form method="POST" action="/admin/keys/issue" class="form-row">
+          <label class="field" style="flex:1;min-width:180px;">顧客メモ / メールアドレス (任意)
+            <input name="owner_email" placeholder="example@company.jp">
+          </label>
+          <label class="field">プラン
+            <select name="plan">
+              <option value="pro">Pro (30日更新)</option>
+              <option value="credits">Credits (買い切り)</option>
+              <option value="enterprise">Enterprise</option>
+            </select>
+          </label>
+          <label class="field">上限コール数
+            <input name="limit" type="number" value="50000" style="width:120px;">
+          </label>
+          <button type="submit" class="btn-primary">キーを発行</button>
+        </form>
+        <table>
+          <thead><tr><th>APIキー / 顧客</th><th>プラン</th><th>利用数 / 上限</th><th>状態</th><th>発行日時(JST)</th><th>操作</th></tr></thead>
+          <tbody id="key-body">${keysHtml || "<tr><td colspan='6' class='sub-text'>発行済みキーはまだありません。</td></tr>"}</tbody>
+        </table>
+      </div>
 
-    <div class="card">
-      <h2 style="margin-top:0;font-size:16px;">x402 決済レシート（直近15件）</h2>
-      <table><thead><tr><th>支払元ウォレット</th><th>金額</th><th>ネットワーク</th><th>Tx Hash</th><th>日時(JST)</th></tr></thead>
-      <tbody>${x402Html || "<tr><td colspan='5'>x402決済はまだありません。</td></tr>"}</tbody></table>
-    </div>
+      <div class="card">
+        <div class="card-head">
+          <div>
+            <h2 class="card-title">x402 決済レシート（直近15件）</h2>
+            <p class="card-desc">Base ネットワーク上で確定した USDC 直接決済の履歴</p>
+          </div>
+        </div>
+        <table>
+          <thead><tr><th>支払元ウォレット</th><th>金額</th><th>ネットワーク</th><th>Tx Hash</th><th>日時(JST)</th></tr></thead>
+          <tbody>${x402Html || "<tr><td colspan='5' class='sub-text'>x402 決済履歴はまだありません。</td></tr>"}</tbody>
+        </table>
+      </div>
+    </section>
 
-    <div class="card">
-      <h2 style="margin-top:0;font-size:16px;">自己増殖キュー（未知エラー需要・リトライ状態）</h2>
-      <table><thead><tr><th>需要</th><th>状態</th><th>対象</th><th>正規化エラー</th><th>最終検知</th></tr></thead>
-      <tbody>${queueHtml || "<tr><td colspan='5'>キューは空です。</td></tr>"}</tbody></table>
-    </div>
+    <!-- TAB 3: 自律採取・AI戦略 -->
+    <section class="panel hidden" data-panel="evolution">
+      <div class="card">
+        <div class="card-head">
+          <div>
+            <h2 class="card-title">進化ライフサイクル（量産・自動昇格・淘汰状況）</h2>
+            <p class="card-desc">初期シード → ヒット蓄積で「昇格候補」→ 高評価維持で「エース昇格」→ 不評が多いものは自動で配信停止</p>
+          </div>
+        </div>
+        <table>
+          <thead><tr><th>状態</th><th>パッチ数</th><th>累計ヒット</th></tr></thead>
+          <tbody>${lifecycleHtml || "<tr><td colspan='3' class='sub-text'>データなし</td></tr>"}</tbody>
+        </table>
+      </div>
 
-    <div class="card">
-      <h2 style="margin-top:0;font-size:16px;">自動採取・淘汰（Cron / GitHub Actions）ログ</h2>
-      <table><thead><tr><th>日時(JST)</th><th>ソース</th><th>追加 / キュー解決</th><th>詳細</th></tr></thead>
-      <tbody>${logHtml || "<tr><td colspan='4'>ログなし</td></tr>"}</tbody></table>
-    </div>
-  </div></body></html>`;
+      <div class="card">
+        <div class="card-head">
+          <div>
+            <h2 class="card-title">自己増殖キュー（未解決エラー需要ランキング）</h2>
+            <p class="card-desc">解決できなかった未知エラーを無償記録し、需要が高い順に自動生成（Gemini）へ回します</p>
+          </div>
+          <input id="queue-search" class="search-input" type="search" placeholder="パッケージ・エラー文で検索…">
+        </div>
+        <table>
+          <thead><tr><th>需要</th><th>状態 / 試行</th><th>対象</th><th>正規化エラー</th><th>最終検知(JST)</th></tr></thead>
+          <tbody id="queue-body">${queueHtml || "<tr><td colspan='5' class='sub-text'>キューは空です。</td></tr>"}</tbody>
+        </table>
+      </div>
 
-  return new Response(html, { headers: { "Content-Type": "text/html; charset=utf-8" } });
+      <div class="card">
+        <div class="card-head">
+          <div>
+            <h2 class="card-title">動的ターゲットOSS監視リスト</h2>
+            <p class="card-desc">ヒットを生まない監視対象は自動淘汰され、需要キューから新パッケージが自動追加されます</p>
+          </div>
+        </div>
+        <table>
+          <thead><tr><th>リポジトリ</th><th>エコシステム / パッケージ</th><th>追加経路</th><th>歩留まり (追加 / Hit / 失敗)</th><th>状態</th></tr></thead>
+          <tbody>${watchHtml || "<tr><td colspan='5' class='sub-text'>初回Harvester実行時に自動初期化されます。</td></tr>"}</tbody>
+        </table>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <div>
+            <h2 class="card-title">AI Profit Strategist 自律改善ログ</h2>
+            <p class="card-desc">日次で収益ファネルを分析して設定調整やPR改善案を提案・記録した履歴</p>
+          </div>
+        </div>
+        <table>
+          <thead><tr><th>日時(JST)</th><th>アクション</th><th>仮説・根拠</th><th>状態</th></tr></thead>
+          <tbody>${strategyHtml || "<tr><td colspan='4' class='sub-text'>まだAI改善ログはありません。</td></tr>"}</tbody>
+        </table>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <div>
+            <h2 class="card-title">自動採取・淘汰（Cron / Actions / 手動）ログ</h2>
+            <p class="card-desc">6時間ごとのWorker定期実行やGitHub Actionsからのパッチ投入結果</p>
+          </div>
+        </div>
+        <table>
+          <thead><tr><th>日時(JST)</th><th>実行元</th><th>追加 / キュー解決</th><th>詳細</th></tr></thead>
+          <tbody>${logHtml || "<tr><td colspan='4' class='sub-text'>ログなし</td></tr>"}</tbody>
+        </table>
+      </div>
+    </section>
+  </main>
+
+  <script>
+  (function () {
+    var tabButtons = document.querySelectorAll('.tab-btn');
+    var panels = document.querySelectorAll('.panel');
+
+    function setTab(name) {
+      for (var i = 0; i < tabButtons.length; i++) {
+        var btn = tabButtons[i];
+        btn.classList.toggle('active', btn.getAttribute('data-tab') === name);
+      }
+      for (var j = 0; j < panels.length; j++) {
+        var p = panels[j];
+        var show = name === 'all' || p.getAttribute('data-panel') === name;
+        p.classList.toggle('hidden', !show);
+      }
+      try { sessionStorage.setItem('eto_admin_tab', name); } catch (e) {}
+      if (window.history && window.history.replaceState) {
+        window.history.replaceState(null, '', '#' + name);
+      }
+    }
+
+    for (var i = 0; i < tabButtons.length; i++) {
+      tabButtons[i].addEventListener('click', function () {
+        setTab(this.getAttribute('data-tab') || 'overview');
+      });
+    }
+
+    var initialTab = (window.location.hash || '').replace('#', '');
+    if (!initialTab) {
+      try { initialTab = sessionStorage.getItem('eto_admin_tab') || ''; } catch (e) {}
+    }
+    if (['overview', 'rails', 'evolution', 'all'].indexOf(initialTab) >= 0) {
+      setTab(initialTab);
+    }
+
+    var copyBtn = document.getElementById('copy-issued-btn');
+    var keyEl = document.getElementById('issued-key-val');
+    if (copyBtn && keyEl && navigator.clipboard) {
+      copyBtn.addEventListener('click', function () {
+        navigator.clipboard.writeText(keyEl.textContent || '').then(function () {
+          copyBtn.textContent = 'コピーしました ✓';
+        });
+      });
+    }
+
+    var currentFilter = 'all';
+    var actSearch = document.getElementById('activity-search');
+    var actPills = document.querySelectorAll('.pill-btn[data-filter]');
+    var actRows = document.querySelectorAll('#activity-body .activity-row');
+
+    function filterActivity() {
+      var q = actSearch ? actSearch.value.trim().toLowerCase() : '';
+      for (var k = 0; k < actRows.length; k++) {
+        var row = actRows[k];
+        var cat = row.getAttribute('data-cat');
+        var hit = row.getAttribute('data-hit');
+        var text = row.getAttribute('data-search') || '';
+        var passCat =
+          currentFilter === 'all' ||
+          (currentFilter === 'hit' ? hit === '1' : cat === currentFilter);
+        var passText = !q || text.indexOf(q) >= 0;
+        row.style.display = passCat && passText ? '' : 'none';
+      }
+    }
+
+    for (var pIdx = 0; pIdx < actPills.length; pIdx++) {
+      actPills[pIdx].addEventListener('click', function () {
+        currentFilter = this.getAttribute('data-filter') || 'all';
+        for (var m = 0; m < actPills.length; m++) {
+          actPills[m].classList.toggle('active', actPills[m] === this);
+        }
+        filterActivity();
+      });
+    }
+    if (actSearch) actSearch.addEventListener('input', filterActivity);
+
+    function bindSimpleSearch(inputId, rowSelector) {
+      var el = document.getElementById(inputId);
+      if (!el) return;
+      var rows = document.querySelectorAll(rowSelector);
+      el.addEventListener('input', function () {
+        var q = el.value.trim().toLowerCase();
+        for (var r = 0; r < rows.length; r++) {
+          var t = rows[r].getAttribute('data-search') || '';
+          rows[r].style.display = !q || t.indexOf(q) >= 0 ? '' : 'none';
+        }
+      });
+    }
+    bindSimpleSearch('key-search', '#key-body .key-row');
+    bindSimpleSearch('queue-search', '#queue-body .queue-row');
+  })();
+  </script>
+</body>
+</html>`;
+
+  return new Response(html, { headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" } });
 }
+

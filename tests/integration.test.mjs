@@ -1754,4 +1754,107 @@ test("16. Batch dependency audit (/v1/audit/dependencies), key recovery, IndexNo
   }
 });
 
+test("17. Redesigned Admin Console: login/logout, activity timeline, top patches, 7d trend, notices & XSS safety", async () => {
+  setupMemoryCache();
+  const { env } = createTestEnv({ ADMIN_TOKEN: "adm_secret_123", FREE_DAILY_QUOTA: "5" });
+
+  // 17a. Unauthenticated GET /admin shows styled Japanese login form
+  const loginPageRes = await worker.fetch(new Request("https://oracle.example.workers.dev/admin"), env);
+  assert.equal(loginPageRes.status, 200);
+  const loginHtml = await loginPageRes.text();
+  assert.ok(loginHtml.includes("ErrorTax Oracle 管理コンソール"));
+  assert.ok(loginHtml.includes("ADMIN_TOKEN"));
+
+  // Wrong token -> 401 HTML with Japanese error message
+  const badLoginRes = await worker.fetch(
+    new Request("https://oracle.example.workers.dev/admin/login", {
+      method: "POST",
+      body: new URLSearchParams({ token: "wrong_token" }),
+    }),
+    env
+  );
+  assert.equal(badLoginRes.status, 401);
+  const badLoginHtml = await badLoginRes.text();
+  assert.ok(badLoginHtml.includes("管理トークンが一致しません"));
+
+  // Correct token -> 302 with HttpOnly eto_admin cookie
+  const okLoginRes = await worker.fetch(
+    new Request("https://oracle.example.workers.dev/admin/login", {
+      method: "POST",
+      body: new URLSearchParams({ token: "adm_secret_123" }),
+    }),
+    env
+  );
+  assert.equal(okLoginRes.status, 302);
+  const setCookie = okLoginRes.headers.get("Set-Cookie") || "";
+  assert.ok(setCookie.includes("eto_admin=adm_secret_123"));
+
+  // Logout -> 302 clearing cookie
+  const logoutRes = await worker.fetch(
+    new Request("https://oracle.example.workers.dev/admin/logout", { method: "POST" }),
+    env
+  );
+  assert.equal(logoutRes.status, 302);
+  assert.match(logoutRes.headers.get("Set-Cookie") || "", /Max-Age=0/);
+
+  // 17b. Generate AI usage activity & XSS-prone API key owner email
+  await worker.fetch(
+    new Request("https://oracle.example.workers.dev/v1/resolve", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-RapidAPI-Proxy-Secret": env.RAPIDAPI_PROXY_SECRET,
+        "X-RapidAPI-User": "external_ai_agent_77",
+      },
+      body: JSON.stringify({
+        ecosystem: "node",
+        package_name: "next",
+        error_message: "Route used params.id. params should be awaited before using its properties",
+      }),
+    }),
+    env
+  );
+
+  await worker.fetch(
+    new Request("https://oracle.example.workers.dev/admin/keys/issue", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Admin-Token": "adm_secret_123" },
+      body: JSON.stringify({ owner_email: "<script>alert(1)</script>@evil.test", plan: "pro", limit: 1000 }),
+    }),
+    env
+  );
+
+  // 17c. Config POST redirects with notice=config_saved#rails
+  const cfgRes = await worker.fetch(
+    new Request("https://oracle.example.workers.dev/admin/config", {
+      method: "POST",
+      headers: { "X-Admin-Token": "adm_secret_123" },
+      body: new URLSearchParams({ free_daily_quota: "8", cta_variant: "credits_first" }),
+    }),
+    env
+  );
+  assert.equal(cfgRes.status, 302);
+  assert.ok((cfgRes.headers.get("Location") || "").includes("notice=config_saved#rails"));
+
+  // 17d. Admin Dashboard renders new overview panels, activity feed, top patches, notice & escapes XSS
+  const dashRes = await worker.fetch(
+    new Request("https://oracle.example.workers.dev/admin?notice=config_saved&issued=eto_pro_demo1234", {
+      headers: { Cookie: "eto_admin=adm_secret_123" },
+    }),
+    env
+  );
+  assert.equal(dashRes.status, 200);
+  const dashHtml = await dashRes.text();
+  assert.ok(dashHtml.includes("直近のAI利用アクティビティ"));
+  assert.ok(dashHtml.includes("RapidAPI Hub"));
+  assert.ok(dashHtml.includes("SYNC_DYNAMIC_APIS"));
+  assert.ok(dashHtml.includes("よく解決されている人気パッチ TOP 10"));
+  assert.ok(dashHtml.includes("過去7日間のアクセス推移"));
+  assert.ok(dashHtml.includes("課金レール本番接続ステータス"));
+  assert.ok(dashHtml.includes("設定（日次無料枠・CTAバリアント）を保存しました。"));
+  assert.ok(dashHtml.includes("eto_pro_demo1234"));
+  assert.ok(!dashHtml.includes("<script>alert(1)</script>"), "Admin dashboard must HTML-escape stored strings");
+});
+
+
 
