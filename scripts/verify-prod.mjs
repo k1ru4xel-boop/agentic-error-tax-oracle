@@ -109,6 +109,40 @@ async function main() {
     if (!res.ok || j?.result?.valid !== true) throw new Error(`Unexpected corp number output: ${JSON.stringify(j)}`);
   });
 
+  await check("POST /mcp (notifications/initialized -> 202 Accepted)", async () => {
+    const res = await fetch(`${baseUrl}/mcp`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }),
+    });
+    if (res.status !== 202) throw new Error(`Expected 202, got ${res.status}`);
+  });
+
+  await check("HEAD /v1/checkout/start (non-404 availability)", async () => {
+    const res = await fetch(`${baseUrl}/v1/checkout/start?plan=credits&currency=usd`, { method: "HEAD" });
+    if (res.status === 404) throw new Error("Returned 404 on HEAD /v1/checkout/start");
+  });
+
+  await check("GET /v1/patches (0 matches consume 0 quota)", async () => {
+    const res = await fetch(`${baseUrl}/v1/patches?package_name=nonexistent_pkg_xyz_check`, { headers });
+    const j = await res.json();
+    if (!res.ok || j.quota_charged !== false) {
+      throw new Error(`Expected quota_charged=false, got: ${JSON.stringify(j)}`);
+    }
+  });
+
+  await check("POST /v1/audit/dependencies (clean 0-finding free policy)", async () => {
+    const res = await fetch(`${baseUrl}/v1/audit/dependencies`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ packages: ["nonexistent_pkg_xyz_check"] }),
+    });
+    const j = await res.json();
+    if (!res.ok || j.status !== "clean" || j.quota_charged !== false) {
+      throw new Error(`Unexpected clean audit response: ${JSON.stringify(j)}`);
+    }
+  });
+
   await check("POST /v1/tools/execute (webhook_signature_verify)", async () => {
     const res = await fetch(`${baseUrl}/v1/tools/execute`, {
       method: "POST",

@@ -276,10 +276,17 @@ async function setupApify(apifyToken, baseUrl, canSyncCloudflare) {
   const sourceFiles = collectApifySourceFiles(actorDir);
 
   const saved = readSavedCredentials();
-  const apifySecret =
-    (process.env.APIFY_PROXY_SECRET || "").trim() ||
-    saved.APIFY_PROXY_SECRET ||
-    `apify_${crypto.randomBytes(20).toString("hex")}`;
+  const explicitApifySecret = (process.env.APIFY_PROXY_SECRET || "").trim() || saved.APIFY_PROXY_SECRET;
+  const existing = await apifyRequest(apifyToken, "GET", `/actors/${encodeURIComponent(actorSlug)}`);
+
+  if (!explicitApifySecret && existing.ok && process.argv.includes("--apify-only")) {
+    console.log(
+      "[Apify] Existing Actor found without APIFY_PROXY_SECRET in env/CI; skipping secret-rotating overwrite (set APIFY_PROXY_SECRET in GitHub Secrets for auto CI sync)."
+    );
+    return `https://apify.com/${username}/${actorName}`;
+  }
+
+  const apifySecret = explicitApifySecret || `apify_${crypto.randomBytes(20).toString("hex")}`;
 
   putSecret("APIFY_PROXY_SECRET", apifySecret, canSyncCloudflare);
 
@@ -288,7 +295,6 @@ async function setupApify(apifyToken, baseUrl, canSyncCloudflare) {
     { name: "APIFY_PROXY_SECRET", value: apifySecret, isSecret: true },
   ];
 
-  const existing = await apifyRequest(apifyToken, "GET", `/actors/${encodeURIComponent(actorSlug)}`);
   let actorId = "";
   if (existing.status === 404) {
     const created = await apifyRequest(apifyToken, "POST", "/actors", {
@@ -380,6 +386,7 @@ async function setupApify(apifyToken, baseUrl, canSyncCloudflare) {
 }
 
 async function main() {
+  const autoOnlyApify = process.argv.includes("--apify-only");
   let toml = fs.readFileSync("wrangler.toml", "utf-8");
   const baseUrl = (process.env.ORACLE_URL || readWranglerVar(toml, "PUBLIC_BASE_URL")).replace(/\/$/, "");
   console.log("=== Agentic Error-Tax Oracle 3レール自動セットアップ ===");
@@ -391,9 +398,10 @@ async function main() {
   }
 
   // 1. Stripe
-  const stripeKey =
-    (process.env.STRIPE_SECRET_KEY || "").trim() ||
-    (await ask("\n[1/4] Stripe Secret Key (sk_live_... / Enterでスキップ): "));
+  const stripeKey = autoOnlyApify
+    ? ""
+    : (process.env.STRIPE_SECRET_KEY || "").trim() ||
+      (await ask("\n[1/4] Stripe Secret Key (sk_live_... / Enterでスキップ): "));
   if (stripeKey) {
     const currency = ((await ask("Stripe 通貨 [jpy / usd] (既定: jpy): ", "jpy")) || "jpy").toLowerCase();
     const res = await setupStripe(stripeKey, baseUrl, currency === "usd" ? "usd" : "jpy", canSyncCloudflare);
@@ -402,8 +410,8 @@ async function main() {
       if (res.creditsLinkUrl) toml = setWranglerVar(toml, "STRIPE_CREDITS_PAYMENT_LINK", res.creditsLinkUrl);
     }
   } else {
-    console.log("\n[1/4] STRIPE_SECRET_KEY 未指定のため Stripe セットアップをスキップしました。");
-    if (process.env.STRIPE_WEBHOOK_SECRET) {
+    console.log("\n[1/4] Stripe セットアップをスキップしました。");
+    if (!autoOnlyApify && process.env.STRIPE_WEBHOOK_SECRET) {
       putSecret("STRIPE_WEBHOOK_SECRET", process.env.STRIPE_WEBHOOK_SECRET, canSyncCloudflare);
     }
   }
@@ -411,15 +419,20 @@ async function main() {
   // 2. Apify Store
   const apifyToken =
     (process.env.APIFY_TOKEN || "").trim() ||
-    (await ask("\n[2/4] Apify Personal API Token (apify_api_... / Enterでスキップ): "));
+    (autoOnlyApify ? "" : await ask("\n[2/4] Apify Personal API Token (apify_api_... / Enterでスキップ): "));
   let detectedActorUrl = "";
   if (apifyToken) {
     detectedActorUrl = await setupApify(apifyToken, baseUrl, canSyncCloudflare);
   } else {
     console.log("\n[2/4] APIFY_TOKEN 未指定のため Apify Actor 自動作成・ビルドをスキップしました。");
-    if (process.env.APIFY_PROXY_SECRET) {
+    if (!autoOnlyApify && process.env.APIFY_PROXY_SECRET) {
       putSecret("APIFY_PROXY_SECRET", process.env.APIFY_PROXY_SECRET, canSyncCloudflare);
     }
+  }
+
+  if (autoOnlyApify) {
+    if (rl) rl.close();
+    return;
   }
 
   const manualApifyUrl =
@@ -447,8 +460,16 @@ async function main() {
     console.log("\n[3/4] X402_PAY_TO_ADDRESS 未指定のため x402 セットアップをスキップしました。");
   }
 
-  // 4. Optional Tokushoho & Resend Secrets
-  for (const key of ["RESEND_API_KEY", "MAIL_FROM", "TOKUSHOHO_SELLER", "TOKUSHOHO_ADDRESS", "TOKUSHOHO_PHONE", "TOKUSHOHO_EMAIL"]) {
+  // 4. Optional Tokushoho, Resend & IndexNow Secrets
+  for (const key of [
+    "RESEND_API_KEY",
+    "MAIL_FROM",
+    "TOKUSHOHO_SELLER",
+    "TOKUSHOHO_ADDRESS",
+    "TOKUSHOHO_PHONE",
+    "TOKUSHOHO_EMAIL",
+    "INDEXNOW_KEY",
+  ]) {
     if (process.env[key]) {
       putSecret(key, process.env[key], canSyncCloudflare);
     }

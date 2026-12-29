@@ -1413,3 +1413,345 @@ test("14. Resilient Gemini multi-model fallback, dynamic repo discovery/culling 
   assert.equal(parsedMcp.result.valid, true);
 });
 
+test("15. MCP 2025-11-25 compliance (202/ping/batch/SSE), 0-hit free quota, HEAD/CORS & harvest budget", async () => {
+  setupMemoryCache();
+  const { sqlite, env } = createTestEnv({ FREE_DAILY_QUOTA: "2" });
+
+  // 15a. notifications/* must return 202 Accepted with empty body + Mcp-Session-Id
+  const notifRes = await worker.fetch(
+    new Request("https://oracle.example.workers.dev/mcp", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }),
+    }),
+    env
+  );
+  assert.equal(notifRes.status, 202);
+  assert.equal(await notifRes.text(), "");
+  assert.ok(notifRes.headers.get("Mcp-Session-Id"));
+
+  // 15b. ping + JSON-RPC batch array + initialize v2.2.0
+  const initRes = await worker.fetch(
+    new Request("https://oracle.example.workers.dev/mcp", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize" }),
+    }),
+    env
+  );
+  assert.equal(initRes.status, 200);
+  const initJson = await initRes.json();
+  assert.equal(initJson.result.serverInfo.version, "2.2.0");
+
+  const batchRes = await worker.fetch(
+    new Request("https://oracle.example.workers.dev/mcp", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify([
+        { jsonrpc: "2.0", id: 10, method: "ping" },
+        { jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: 9 } },
+        { jsonrpc: "2.0", id: 11, method: "tools/list" },
+      ]),
+    }),
+    env
+  );
+  assert.equal(batchRes.status, 200);
+  const batchJson = await batchRes.json();
+  assert.equal(Array.isArray(batchJson), true);
+  assert.equal(batchJson.length, 2);
+  assert.deepEqual(batchJson[0].result, {});
+  assert.ok(batchJson[1].result.tools.some((t) => t.name === "audit_dependencies"));
+
+  // 15c. GET /mcp SSE handshake + GET /mcp discovery JSON
+  const sseRes = await worker.fetch(
+    new Request("https://oracle.example.workers.dev/mcp", {
+      headers: { Accept: "text/event-stream" },
+    }),
+    env
+  );
+  assert.equal(sseRes.status, 200);
+  assert.match(sseRes.headers.get("Content-Type") || "", /text\/event-stream/i);
+  assert.ok(sseRes.headers.get("Mcp-Session-Id"));
+  const sseBody = await sseRes.text();
+  assert.ok(sseBody.includes("event: endpoint"));
+  assert.ok(sseBody.includes("/mcp"));
+
+  // 15d. 0-hit GET /v1/patches and MCP list_breaking_changes do NOT consume quota + Expose X-CTA-Variant
+  const zeroPatchesRes = await worker.fetch(
+    new Request("https://oracle.example.workers.dev/v1/patches?package_name=definitely_nonexistent_pkg_999", {
+      headers: { "CF-Connecting-IP": "8.8.8.8" },
+    }),
+    env
+  );
+  assert.equal(zeroPatchesRes.status, 200);
+  assert.match(zeroPatchesRes.headers.get("Access-Control-Expose-Headers") || "", /X-CTA-Variant/);
+  assert.ok(zeroPatchesRes.headers.get("X-CTA-Variant"));
+  const zeroPatchesJson = await zeroPatchesRes.json();
+  assert.equal(zeroPatchesJson.patches.length, 0);
+  assert.equal(zeroPatchesJson.quota_charged, false);
+
+  const mcpZeroPatches = await worker.fetch(
+    new Request("https://oracle.example.workers.dev/mcp", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "CF-Connecting-IP": "8.8.8.8" },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 21,
+        method: "tools/call",
+        params: { name: "list_breaking_changes", arguments: { package_name: "definitely_nonexistent_pkg_999" } },
+      }),
+    }),
+    env
+  );
+  const mcpZeroJson = await mcpZeroPatches.json();
+  const parsedZero = JSON.parse(mcpZeroJson.result.content[0].text);
+  assert.equal(parsedZero.quota_charged, false);
+
+  // Confirm free quota was NOT consumed by the 0-hit queries (2 - 1 = 1 after 1 real resolve)
+  const hitAfterZero = await worker.fetch(
+    new Request("https://oracle.example.workers.dev/v1/resolve", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "CF-Connecting-IP": "8.8.8.8" },
+      body: JSON.stringify({
+        ecosystem: "node",
+        package_name: "next",
+        error_message: "Route used params.id. params should be awaited before using its properties",
+      }),
+    }),
+    env
+  );
+  assert.equal(hitAfterZero.status, 200);
+  assert.equal(hitAfterZero.headers.get("X-Free-Remaining"), "1");
+
+  // 15e. HEAD /v1/checkout/start never mutates DB (no checkout_start row logged)
+  const eventsBefore = sqlite.prepare("SELECT COUNT(*) as c FROM billing_events WHERE rail = 'checkout_start'").get().c;
+  const headOk = await worker.fetch(
+    new Request("https://oracle.example.workers.dev/v1/checkout/start?plan=credits", { method: "HEAD" }),
+    env
+  );
+  assert.equal(headOk.status, 200);
+  const headNoCheckout = await worker.fetch(
+    new Request("https://oracle.example.workers.dev/v1/checkout/start?plan=credits", { method: "HEAD" }),
+    { ...env, STRIPE_PAYMENT_LINK: "", STRIPE_CREDITS_PAYMENT_LINK: "", STRIPE_SECRET_KEY: "" }
+  );
+  assert.equal(headNoCheckout.status, 503);
+  const eventsAfter = sqlite.prepare("SELECT COUNT(*) as c FROM billing_events WHERE rail = 'checkout_start'").get().c;
+  assert.equal(eventsAfter, eventsBefore);
+
+  // 15f. runAutonomousHarvest respects maxSubrequests budget and still writes harvest_logs
+  const nowSec = Math.floor(Date.now() / 1000);
+  for (let i = 0; i < 3; i++) {
+    sqlite
+      .prepare(
+        "INSERT INTO unknown_error_queue (fingerprint, ecosystem, package_name, normalized_error, raw_sample, demand_count, status, first_seen_at, last_seen_at) VALUES (?, 'node', 'fake-pkg', 'fake error', 'Error: fake failure', 5, 'pending', ?, ?)"
+      )
+      .run(`budget_fp_${i}`, nowSec, nowSec);
+  }
+  let harvestFetchCalls = 0;
+  const mockBudgetFetch = async (url) => {
+    harvestFetchCalls++;
+    if (String(url).includes("generativelanguage.googleapis.com")) {
+      return new Response(
+        JSON.stringify({
+          candidates: [
+            {
+              content: {
+                parts: [
+                  {
+                    text: JSON.stringify({
+                      error_code: "ERR_TEST",
+                      error_pattern: "fake failure",
+                      version_range: "*",
+                      root_cause: "Synthetic failure",
+                      fix_summary: "Apply fix",
+                      patch_code: "export const fixed = true;\n// verify fix",
+                      workaround_cmd: "",
+                      confidence: 0.9,
+                    }),
+                  },
+                ],
+              },
+            },
+          ],
+        }),
+        { status: 200 }
+      );
+    }
+    return new Response(JSON.stringify([]), { status: 200 });
+  };
+  await harvesterMod.runAutonomousHarvest(
+    { ...env, GEMINI_API_KEY: "fake_gemini_key" },
+    { maxSubrequests: 6, fetchImpl: mockBudgetFetch }
+  );
+  assert.ok(harvestFetchCalls <= 6, `expected <= 6 subrequests, got ${harvestFetchCalls}`);
+  const logRow = sqlite.prepare("SELECT source, note FROM harvest_logs ORDER BY id DESC LIMIT 1").get();
+  assert.equal(logRow.source, "worker-cron");
+});
+
+test("16. Batch dependency audit (/v1/audit/dependencies), key recovery, IndexNow & >=60 seed patches", async () => {
+  setupMemoryCache();
+  const { sqlite, env } = createTestEnv({ FREE_DAILY_QUOTA: "2", INDEXNOW_KEY: "idx_test_key_42" });
+
+  // 16a. Expanded corpus check (>= 60 verified seed patches)
+  const seedCount = sqlite.prepare("SELECT COUNT(*) as cnt FROM error_patches WHERE verified = 1").get().cnt;
+  assert.ok(seedCount >= 60, `expected >= 60 verified seed patches, found ${seedCount}`);
+
+  // 16b. IndexNow ownership txt route
+  const idxRes = await worker.fetch(new Request("https://oracle.example.workers.dev/idx_test_key_42.txt"), env);
+  assert.equal(idxRes.status, 200);
+  assert.equal(await idxRes.text(), "idx_test_key_42");
+  const idxMissing = await worker.fetch(
+    new Request("https://oracle.example.workers.dev/idx_test_key_42.txt"),
+    { ...env, INDEXNOW_KEY: "" }
+  );
+  assert.equal(idxMissing.status, 404);
+
+  // 16c. POST /v1/audit/dependencies: 0 findings = clean & free; matches = findings_detected & charged
+  const cleanAudit = await worker.fetch(
+    new Request("https://oracle.example.workers.dev/v1/audit/dependencies", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "CF-Connecting-IP": "9.9.9.9" },
+      body: JSON.stringify({ packages: ["nonexistent-clean-pkg-xyz"], ecosystem: "node" }),
+    }),
+    env
+  );
+  assert.equal(cleanAudit.status, 200);
+  assert.equal(cleanAudit.headers.get("X-Free-Remaining"), "2");
+  const cleanJson = await cleanAudit.json();
+  assert.equal(cleanJson.status, "clean");
+  assert.equal(cleanJson.quota_charged, false);
+  assert.equal(cleanJson.findings.length, 0);
+
+  const dirtyAudit = await worker.fetch(
+    new Request("https://oracle.example.workers.dev/v1/audit/dependencies", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "CF-Connecting-IP": "9.9.9.9" },
+      body: JSON.stringify({
+        package_json: { dependencies: { next: "^15.0.0", "clean-pkg-xyz": "1.0.0" } },
+        requirements_txt: "pydantic==2.9.0\nfastapi==0.115.0\n",
+      }),
+    }),
+    env
+  );
+  assert.equal(dirtyAudit.status, 200);
+  assert.equal(dirtyAudit.headers.get("X-Free-Remaining"), "1");
+  const dirtyJson = await dirtyAudit.json();
+  assert.equal(dirtyJson.status, "findings_detected");
+  assert.equal(dirtyJson.quota_charged, true);
+  assert.ok(dirtyJson.findings.length >= 2);
+  assert.ok(dirtyJson.findings.some((f) => f.package_name === "next"));
+  assert.ok(dirtyJson.findings.some((f) => f.package_name === "pydantic"));
+
+  // MCP audit_dependencies tool call
+  const mcpAudit = await worker.fetch(
+    new Request("https://oracle.example.workers.dev/mcp", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "CF-Connecting-IP": "9.9.9.9" },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 77,
+        method: "tools/call",
+        params: { name: "audit_dependencies", arguments: { dependencies: { next: "15.0.0" }, ecosystem: "node" } },
+      }),
+    }),
+    env
+  );
+  assert.equal(mcpAudit.status, 200);
+  const mcpAuditJson = await mcpAudit.json();
+  const parsedAudit = JSON.parse(mcpAuditJson.result.content[0].text);
+  assert.equal(parsedAudit.status, "findings_detected");
+
+  // 16d. POST /v1/keys/recover (session_id lookup + non-leaky email resend)
+  const nowSec = Math.floor(Date.now() / 1000);
+  sqlite
+    .prepare(
+      `INSERT INTO api_keys (api_key, owner_email, plan, monthly_limit, usage_count, period_start, stripe_checkout_session_id, active, created_at)
+       VALUES (?, ?, 'pro', 50000, 12, ?, ?, 1, ?)`
+    )
+    .run("eto_pro_recover_123", "buyer@example.com", nowSec, "cs_live_test_999", nowSec);
+
+  const recBySession = await worker.fetch(
+    new Request("https://oracle.example.workers.dev/v1/keys/recover", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ session_id: "cs_live_test_999" }),
+    }),
+    env
+  );
+  assert.equal(recBySession.status, 200);
+  const recSessionJson = await recBySession.json();
+  assert.equal(recSessionJson.ok, true);
+  assert.equal(recSessionJson.api_key, "eto_pro_recover_123");
+
+  const recShortSession = await worker.fetch(
+    new Request("https://oracle.example.workers.dev/v1/keys/recover", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ session_id: "cs_live_short" }),
+    }),
+    env
+  );
+  assert.equal(recShortSession.status, 400);
+
+  const recMissingSession = await worker.fetch(
+    new Request("https://oracle.example.workers.dev/v1/keys/recover", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ session_id: "cs_live_missing_session_999" }),
+    }),
+    env
+  );
+  assert.equal(recMissingSession.status, 404);
+
+  const recEmailNoResend = await worker.fetch(
+    new Request("https://oracle.example.workers.dev/v1/keys/recover", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ email: "buyer@example.com" }),
+    }),
+    env
+  );
+  const recNoResendJson = await recEmailNoResend.json();
+  assert.equal(recNoResendJson.email_delivery_configured, false);
+  assert.equal(recNoResendJson.api_key, undefined);
+
+  // Mock Resend API when RESEND_API_KEY is configured and verify anti-enumeration
+  const sentEmails = [];
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async (url, init) => {
+    if (String(url).includes("api.resend.com/emails")) {
+      sentEmails.push(JSON.parse(String(init?.body || "{}")));
+      return new Response(JSON.stringify({ id: "re_test_1" }), { status: 200 });
+    }
+    return origFetch(url, init);
+  };
+  try {
+    const envWithResend = { ...env, RESEND_API_KEY: "re_live_mock" };
+    const rKnown = await worker.fetch(
+      new Request("https://oracle.example.workers.dev/v1/keys/recover", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ email: "buyer@example.com" }),
+      }),
+      envWithResend
+    );
+    const rUnknown = await worker.fetch(
+      new Request("https://oracle.example.workers.dev/v1/keys/recover", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ email: "stranger@example.com" }),
+      }),
+      envWithResend
+    );
+    const knownJson = await rKnown.json();
+    const unknownJson = await rUnknown.json();
+    assert.deepEqual(knownJson, unknownJson, "Email recovery response must be identical to prevent account enumeration");
+    assert.equal(knownJson.ok, true);
+    assert.equal(sentEmails.length, 1);
+    assert.ok(sentEmails[0].text.includes("eto_pro_recover_123"));
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+

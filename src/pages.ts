@@ -139,7 +139,7 @@ export async function renderLandingPage(env: Env): Promise<Response> {
 
   <div class="card" id="connect">
     <h2 style="margin-top:0;font-size:18px;color:#fff;">Connect Your AI Agent &amp; Upgrade Rails</h2>
-    <p class="muted">Add directly to Claude Desktop, Cursor, Windsurf, or any MCP-compatible autonomous agent (Streamable HTTP):</p>
+    <p class="muted">Add directly to Claude Desktop, Cursor, Windsurf, or any MCP-compatible autonomous agent (Streamable HTTP or zero-dep stdio via <code>npx</code>):</p>
     <pre>{
   "mcpServers": {
     "error-tax-oracle": {
@@ -148,6 +148,18 @@ export async function renderLandingPage(env: Env): Promise<Response> {
     }
   }
 }</pre>
+    <details style="margin:10px 0 14px;">
+      <summary class="muted" style="cursor:pointer;color:#7dd3fc;">Using a stdio-only MCP client? Click for npx config &amp; dependency audit CLI</summary>
+      <pre style="margin-top:8px;">{
+  "mcpServers": {
+    "error-tax-oracle": {
+      "command": "npx",
+      "args": ["--yes", "github:k1ru4xel-boop/agentic-error-tax-oracle", "mcp"],
+      "env": { "ORACLE_API_KEY": "OPTIONAL_PRO_OR_CREDITS_KEY" }
+    }
+  }
+}</pre>
+    </details>
     <div style="display:flex;gap:10px;flex-wrap:wrap;">
       ${stripe.creditsUrl ? `<a class="btn" style="background:#0284c7;" href="${escapeHtml(stripe.creditsUrl)}">${escapeHtml(crCalls)} Credits Pack ($${escapeHtml(crUsd)} / ¥${escapeHtml(crJpy)})</a>` : ""}
       ${stripe.proUrl ? `<a class="btn" style="background:#635bff;" href="${escapeHtml(stripe.proUrl)}">Pro 50,000/mo ($${escapeHtml(proUsd)}/mo)</a>` : ""}
@@ -164,10 +176,11 @@ export async function renderLandingPage(env: Env): Promise<Response> {
         : ""
     }
     <div style="margin-top:16px;padding-top:14px;border-top:1px solid #1e293b;">
-      <strong style="font-size:14px;color:#fff;">Check API Key Quota / Manage Subscription</strong>
+      <strong style="font-size:14px;color:#fff;">Check Quota / Recover Key (via Session ID or Email) / Manage Billing</strong>
       <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-top:6px;">
-        <input id="keyCheckInput" placeholder="eto_pro_... or eto_crd_..." style="flex:1;min-width:220px;margin-top:0;">
+        <input id="keyCheckInput" placeholder="eto_pro_... / cs_live_... / purchase email" style="flex:1;min-width:220px;margin-top:0;">
         <button id="checkKeyBtn" style="margin-top:0;background:#334155;">Check Usage</button>
+        <button id="recoverKeyBtn" style="margin-top:0;background:#0369a1;">Recover Key</button>
         ${stripe.hasSecret ? `<button id="portalBtn" style="margin-top:0;background:#475569;">Manage Billing</button>` : ""}
       </div>
       <pre id="keyCheckOut" style="display:none;margin-top:10px;"></pre>
@@ -208,6 +221,19 @@ document.getElementById('checkKeyBtn').addEventListener('click', async () => {
   out.style.display = 'block';
   if (!key) { out.textContent = 'Enter your eto_pro_... or eto_crd_... API key first.'; return; }
   const res = await fetch('/v1/keys/usage', { headers: { 'X-API-Key': key } });
+  out.textContent = await res.text();
+});
+document.getElementById('recoverKeyBtn').addEventListener('click', async () => {
+  const val = document.getElementById('keyCheckInput').value.trim();
+  const out = document.getElementById('keyCheckOut');
+  out.style.display = 'block';
+  if (!val) { out.textContent = 'Enter your Stripe Checkout session_id (cs_live_...) or purchase email.'; return; }
+  const payload = val.includes('@') ? { email: val } : { session_id: val };
+  const res = await fetch('/v1/keys/recover', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload)
+  });
   out.textContent = await res.text();
 });
 const portalBtn = document.getElementById('portalBtn');
@@ -545,6 +571,10 @@ export async function renderCheckoutSuccessPage(env: Env, sessionId: string): Pr
     <p style="color:#94a3b8;">Plan: <strong>${escapeHtml(keyRow.plan)}</strong> (${escapeHtml(quotaDesc)}) · Save this key securely:</p>
     <pre id="k">${escapeHtml(keyRow.api_key)}</pre>
     <button onclick="navigator.clipboard.writeText(document.getElementById('k').textContent)">Copy API Key</button>
+    <div style="margin-top:14px;padding:12px;border:1px solid #334155;border-radius:8px;background:#020617;font-size:13px;color:#cbd5e1;">
+      <strong>Bookmark / Save Recovery ID:</strong> Your Stripe Session ID is <code>${escapeHtml(cleanSessionId)}</code>.<br>
+      You can bookmark this page or recover your key anytime on <a href="/#connect" style="color:#38bdf8;">/#connect</a> using this Session ID.
+    </div>
     <h3 style="margin-top:22px;color:#fff;">MCP Configuration</h3>
     <pre>{
   "mcpServers": {

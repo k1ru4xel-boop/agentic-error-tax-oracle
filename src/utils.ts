@@ -143,7 +143,7 @@ export function jsonResponse(data: unknown, status = 200, extraHeaders: Record<s
       "Access-Control-Allow-Headers":
         "Content-Type, Authorization, X-API-Key, X-RapidAPI-Proxy-Secret, X-RapidAPI-User, X-Apify-Secret, X-PAYMENT, PAYMENT-SIGNATURE, Payment-Authorization, X-Admin-Token, X-Ingest-Secret, Mcp-Session-Id",
       "Access-Control-Expose-Headers":
-        "PAYMENT-REQUIRED, PAYMENT-RESPONSE, X-PAYMENT-RESPONSE, X-Billing-Rail, X-Free-Remaining, X-Payment-Required, X-Price-USD",
+        "PAYMENT-REQUIRED, PAYMENT-RESPONSE, X-PAYMENT-RESPONSE, X-Billing-Rail, X-Free-Remaining, X-Payment-Required, X-Price-USD, X-CTA-Variant",
       ...extraHeaders,
     },
   });

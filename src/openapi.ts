@@ -171,6 +171,40 @@ export function renderOpenApiSpec(env: Env): Response {
           responses: { "200": { description: "Stats payload" } },
         },
       },
+      "/v1/audit/dependencies": {
+        post: {
+          operationId: "auditDependencies",
+          summary: "Batch-audit dependencies (package.json / requirements.txt / map) for verified breaking changes (No-Cure-No-Pay: 0 findings is free)",
+          requestBody: {
+            required: true,
+            content: {
+              "application/json": {
+                schema: {
+                  type: "object",
+                  properties: {
+                    dependencies: { type: "object" },
+                    package_json: { type: "string" },
+                    requirements_txt: { type: "string" },
+                    packages: { type: "array", items: { type: "string" } },
+                    ecosystem: { type: "string" },
+                  },
+                },
+              },
+            },
+          },
+          responses: {
+            "200": { description: "Audit findings or clean report" },
+            "402": { description: "Payment required" },
+          },
+        },
+      },
+      "/v1/keys/recover": {
+        post: {
+          operationId: "recoverApiKey",
+          summary: "Recover API key using Stripe checkout session_id or trigger email resend via RESEND_API_KEY",
+          responses: { "200": { description: "Recovery result or email dispatch confirmation" } },
+        },
+      },
     },
   };
   return jsonResponse(spec);
@@ -184,23 +218,25 @@ export function renderLlmsTxt(env: Env): Response {
     ``,
     `## Endpoints`,
     `- POST ${baseUrl}/v1/resolve : Submit { error_message, ecosystem, package_name } -> returns verified minimal code fix JSON (cache miss does NOT consume quota or settle x402)`,
-    `- POST ${baseUrl}/v1/tools/execute : Execute deterministic Japanese M2M tools (${PROMOTED_TOOL_CATALOG.map((t) => t.name).join(", ")})`,
+    `- POST ${baseUrl}/v1/tools/execute : Execute deterministic Japanese M2M & webhook tools (${PROMOTED_TOOL_CATALOG.map((t) => t.name).join(", ")})`,
+    `- POST ${baseUrl}/v1/audit/dependencies : Batch-scan dependencies / package.json / requirements.txt for breaking-change traps (clean = free)`,
     `- POST ${baseUrl}/v1/feedback : Report { resolution_id, helpful } to guide autonomous patch curation`,
     `- POST ${baseUrl}/mcp : Native Model Context Protocol (MCP) Streamable HTTP JSON-RPC 2.0 server`,
     `- GET ${baseUrl}/.well-known/mcp/server-card.json : MCP Server Card (SEP-1649/SEP-2127)`,
     `- GET ${baseUrl}/.well-known/x402 : x402 v2 machine payment discovery manifest`,
     `- GET ${baseUrl}/api/v1/catalog : Pricing & payment-rails catalog (Stripe, x402, Apify, RapidAPI)`,
     `- POST ${baseUrl}/v1/checkout/session : Create Stripe Pro / Credit Pack checkout link`,
+    `- POST ${baseUrl}/v1/keys/recover : Recover API key by checkout session_id or request email resend`,
     `- GET ${baseUrl}/v1/keys/usage : Check API key remaining quota`,
     `- GET ${baseUrl}/openapi.json : OpenAPI 3.1 specification`,
     `- GET ${baseUrl}/sitemap.xml : Index of all verified fix pages`,
     `- GET ${baseUrl}/v1/stats : Live token-savings telemetry`,
     ``,
     `## Supported Ecosystems`,
-    `- Node.js / TypeScript (Next.js, React 19, Stripe, OpenAI, Gemini, Prisma, Vite)`,
-    `- Python (Pydantic v2, FastAPI)`,
+    `- Node.js / TypeScript (Next.js, React 19, Vite 6, Tailwind v4, Drizzle, Prisma, Stripe, OpenAI, Gemini, Anthropic)`,
+    `- Python (Pydantic v2, FastAPI, SQLAlchemy 2.0)`,
     `- Cloudflare Workers & D1`,
-    `- Japanese APIs & Business Specs (LINE, Rakuten, PayPay OPA, jGrants, Qualified Invoice T+13, Japanese Era/Zengin)`,
+    `- Japanese APIs & Business Specs (LINE, Rakuten, PayPay OPA, freee, kintone, jGrants, Qualified Invoice T+13, NTA 13-digit Corp Number, Japanese Era/Zengin)`,
   ].join("\n");
   return new Response(txt, { headers: { "Content-Type": "text/plain; charset=utf-8" } });
 }
