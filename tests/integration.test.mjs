@@ -726,12 +726,18 @@ test("9. v1-to-v2 schema upgrade compatibility, implicit/explicit feedback, and 
     ALTER TABLE billing_events ADD COLUMN caller_hash TEXT DEFAULT '';
     ALTER TABLE billing_events ADD COLUMN fingerprint TEXT DEFAULT '';
     ALTER TABLE billing_events ADD COLUMN latency_ms INTEGER DEFAULT 0;
+    ALTER TABLE billing_events ADD COLUMN meta TEXT DEFAULT '';
   `);
 
   const root = path.resolve(path.dirname(new URL(import.meta.url).pathname), "..");
   v1Sqlite.exec(fs.readFileSync(path.join(root, "schema.sql"), "utf-8"));
   v1Sqlite.exec(fs.readFileSync(path.join(root, "seed_patches.sql"), "utf-8"));
   v1Sqlite.exec("INSERT INTO error_patches_fts(error_patches_fts) VALUES ('rebuild');");
+  const tables = v1Sqlite
+    .prepare("SELECT name FROM sqlite_master WHERE type='table'")
+    .all()
+    .map((r) => r.name);
+  assert.ok(tables.includes("watch_repos") && tables.includes("runtime_config") && tables.includes("profit_strategies"));
 
   const { env } = createTestEnv();
 
@@ -1120,3 +1126,290 @@ test("12. MCP discovery manifests, x402 discovery, Apify Store auth & repo manif
     assert.ok(parsed, `${rel} must parse cleanly`);
   }
 });
+
+test("13. Autonomous profit funnel telemetry, low-quota upsell, A/B CTA tuning & strategy API", async () => {
+  setupMemoryCache();
+  const { sqlite, env } = createTestEnv({
+    FREE_DAILY_QUOTA: "3",
+    STRIPE_PAYMENT_LINK: "",
+    STRIPE_SECRET_KEY: "sk_test_mock",
+  });
+
+  // 13a. Call #1 of 3 -> remainingAfter=2 -> quota_notice present with tracked variant & source
+  const r1 = await worker.fetch(
+    new Request("https://oracle.example.workers.dev/v1/resolve", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "CF-Connecting-IP": "9.9.9.9" },
+      body: JSON.stringify({
+        ecosystem: "node",
+        package_name: "next",
+        error_message: "Route used params.id. params should be awaited before using its properties",
+      }),
+    }),
+    env
+  );
+  assert.equal(r1.status, 200);
+  const j1 = await r1.json();
+  assert.equal(j1.status, "resolved");
+  assert.ok(j1.quota_notice, "Low remaining (<=2) must emit quota_notice");
+  assert.equal(j1.quota_notice.free_remaining_today, 2);
+  assert.ok(String(j1.quota_notice.credits_checkout_url).includes("source=quota_low"));
+
+  // Exhaust remaining 2 calls -> 4th call returns 402 with cta_experiment
+  for (let i = 0; i < 2; i++) {
+    await worker.fetch(
+      new Request("https://oracle.example.workers.dev/v1/tools/execute", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "CF-Connecting-IP": "9.9.9.9" },
+        body: JSON.stringify({ tool: "jp_invoice_validate", params: { invoice_number: "T7000012050002" } }),
+      }),
+      env
+    );
+  }
+  const rBlocked = await worker.fetch(
+    new Request("https://oracle.example.workers.dev/v1/resolve", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "CF-Connecting-IP": "9.9.9.9" },
+      body: JSON.stringify({ error_message: "anything" }),
+    }),
+    env
+  );
+  assert.equal(rBlocked.status, 402);
+  const jBlocked = await rBlocked.json();
+  assert.ok(jBlocked.cta_experiment?.variant);
+  assert.ok(jBlocked.payment_rails.stripe_credits_checkout.includes("source=402"));
+
+  // 13b. Track checkout_start & stripe_paid conversion events
+  const { env: linkEnv, sqlite: linkDb } = createTestEnv({ FREE_DAILY_QUOTA: "3" });
+  const csRes = await worker.fetch(
+    new Request("https://oracle.example.workers.dev/v1/checkout/session", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "CF-Connecting-IP": "9.9.9.9" },
+      body: JSON.stringify({ plan: "credits", currency: "usd", source: "402", variant: "credits_first" }),
+    }),
+    linkEnv
+  );
+  assert.equal(csRes.status, 200);
+
+  const stripePayload = JSON.stringify({
+    type: "checkout.session.completed",
+    data: {
+      object: {
+        id: "cs_profit_test_1",
+        mode: "payment",
+        currency: "usd",
+        amount_total: 900,
+        customer: "cus_profit_1",
+        customer_details: { email: "buyer@example.com" },
+        metadata: { plan: "credits", calls: "500", source: "402", variant: "credits_first" },
+      },
+    },
+  });
+  const whRes = await worker.fetch(
+    new Request("https://oracle.example.workers.dev/webhook/stripe", {
+      method: "POST",
+      headers: { "stripe-signature": signStripe(stripePayload, linkEnv.STRIPE_WEBHOOK_SECRET) },
+      body: stripePayload,
+    }),
+    linkEnv
+  );
+  assert.equal(whRes.status, 200);
+
+  // 13c. /v1/internal/telemetry requires INGEST_SECRET and returns funnel + variant stats
+  const unauthTel = await worker.fetch(new Request("https://oracle.example.workers.dev/v1/internal/telemetry"), linkEnv);
+  assert.equal(unauthTel.status, 401);
+
+  const telRes = await worker.fetch(
+    new Request("https://oracle.example.workers.dev/v1/internal/telemetry", {
+      headers: { "X-Ingest-Secret": linkEnv.INGEST_SECRET },
+    }),
+    linkEnv
+  );
+  assert.equal(telRes.status, 200);
+  const telJson = await telRes.json();
+  assert.equal(telJson.cta_variants_14d.credits_first.checkout_starts, 1);
+  assert.equal(telJson.cta_variants_14d.credits_first.paid, 1);
+  assert.ok(Array.isArray(telJson.watch_repos) && telJson.watch_repos.length >= 8);
+
+  // 13d. /v1/internal/strategy updates bounded runtime_config + adds watchlist repo & logs hypothesis
+  const stratRes = await worker.fetch(
+    new Request("https://oracle.example.workers.dev/v1/internal/strategy", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Ingest-Secret": linkEnv.INGEST_SECRET },
+      body: JSON.stringify({
+        hypothesis: "Credits-first converts better on 402 hits",
+        expected_impact: "+15% checkout conversion",
+        tune: { free_daily_quota: 7, cta_variant: "credits_first", reason: "experiment winner" },
+        add_watch_repos: [{ repo: "drizzle-team/drizzle-orm", ecosystem: "node", pkg: "drizzle-orm" }],
+      }),
+    }),
+    linkEnv
+  );
+  assert.equal(stratRes.status, 200);
+  const stratJson = await stratRes.json();
+  assert.equal(stratJson.appliedTuning.free_daily_quota, "7");
+  assert.equal(stratJson.appliedTuning.cta_variant, "credits_first");
+  assert.equal(stratJson.reposAdded, 1);
+
+  // New free caller immediately sees updated free_daily_quota=7 and pinned ctaVariant='credits_first'
+  const rAfter = await worker.fetch(
+    new Request("https://oracle.example.workers.dev/v1/resolve", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "CF-Connecting-IP": "10.20.30.40" },
+      body: JSON.stringify({
+        ecosystem: "node",
+        package_name: "next",
+        error_message: "Route used params.id. params should be awaited before using its properties",
+      }),
+    }),
+    linkEnv
+  );
+  assert.equal(rAfter.status, 200);
+  assert.equal(rAfter.headers.get("X-Free-Remaining"), "6");
+  assert.equal(rAfter.headers.get("X-CTA-Variant"), "credits_first");
+
+  // 13e. Auto-tuner pins clear A/B winner when conversions >= 10 threshold and >20% margin
+  const nowSec = Math.floor(Date.now() / 1000);
+  for (let i = 0; i < 12; i++) {
+    linkDb
+      .prepare(
+        "INSERT INTO billing_events (rail, endpoint, caller_hash, meta, created_at) VALUES ('checkout_start', '/v1/checkout/start', ?, ?, ?)"
+      )
+      .run(`c_${i}`, JSON.stringify({ variant: "pay_as_you_go" }), nowSec);
+  }
+  for (let i = 0; i < 3; i++) {
+    linkDb
+      .prepare(
+        "INSERT INTO billing_events (rail, endpoint, caller_hash, meta, created_at) VALUES ('stripe_paid', '/webhook/stripe', ?, ?, ?)"
+      )
+      .run(`p_${i}`, JSON.stringify({ variant: "pay_as_you_go" }), nowSec);
+  }
+  const tuneOut = await harvesterMod.tuneRuntimeConfigFromTelemetry(linkEnv);
+  assert.equal(tuneOut.ctaPinned, "pay_as_you_go");
+  assert.ok(sqlite);
+});
+
+test("14. Resilient Gemini multi-model fallback, dynamic repo discovery/culling & new M2M tools", async () => {
+  setupMemoryCache();
+  const { sqlite, env } = createTestEnv({ FREE_DAILY_QUOTA: "10" });
+
+  // 14a. Gemini 503 on gemini-3.5-flash-lite falls back seamlessly to gemini-2.5-flash
+  const calledModels = [];
+  const mockGeminiFetch = async (url) => {
+    const m = String(url).match(/models\/([^:]+):generateContent/);
+    const model = m ? m[1] : "";
+    calledModels.push(model);
+    if (model === "gemini-3.5-flash-lite") {
+      return new Response(JSON.stringify({ error: { code: 503, message: "UNAVAILABLE" } }), { status: 503 });
+    }
+    return new Response(
+      JSON.stringify({
+        candidates: [{ content: { parts: [{ text: JSON.stringify({ ok: true, model }) }] } }],
+      }),
+      { status: 200 }
+    );
+  };
+  const gen = await harvesterMod.generateWithGeminiResilient("fake_key", "return json", {
+    retriesPerModel: 2,
+    retryDelayMs: 0,
+    fetchImpl: mockGeminiFetch,
+  });
+  assert.equal(gen.ok, true);
+  assert.equal(gen.modelUsed, "gemini-2.5-flash");
+  assert.deepEqual(calledModels, ["gemini-3.5-flash-lite", "gemini-3.5-flash-lite", "gemini-2.5-flash"]);
+
+  // 14b. Dynamic repo auto-discovery from npm/PyPI + zero-yield culling
+  const mockPkgFetch = async (url) => {
+    if (String(url).includes("registry.npmjs.org/hono")) {
+      return new Response(JSON.stringify({ repository: { url: "git+https://github.com/honojs/hono.git" } }), {
+        status: 200,
+      });
+    }
+    return new Response("Not Found", { status: 404 });
+  };
+  const found = await harvesterMod.discoverRepoForPackage("hono", "node", {}, mockPkgFetch);
+  assert.deepEqual(found, { repo: "honojs/hono", ecosystem: "node", pkg: "hono" });
+
+  await harvesterMod.ensureWatchReposSeeded(env);
+  const oldTs = Math.floor(Date.now() / 1000) - 20 * 86400;
+  sqlite
+    .prepare(
+      "INSERT INTO watch_repos (repo, ecosystem, pkg, source, patches_inserted, hit_yield, fail_streak, active, created_at) VALUES ('dead/pkg', 'node', 'dead-pkg', 'auto_discovery', 0, 0, 5, 1, ?)"
+    )
+    .run(oldTs);
+  const evo = await harvesterMod.runEvolutionarySelection(env);
+  assert.ok(evo.reposCulled >= 1);
+  const culledRow = sqlite.prepare("SELECT active FROM watch_repos WHERE repo = 'dead/pkg'").get();
+  assert.equal(culledRow.active, 0);
+
+  // 14c. jp_corp_number_validate deterministic math
+  const corpValid = await (
+    await worker.fetch(
+      new Request("https://oracle.example.workers.dev/v1/tools/execute", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ tool: "jp_corp_number_validate", params: { corporate_number: "7000012050002" } }),
+      }),
+      env
+    )
+  ).json();
+  assert.equal(corpValid.result.valid, true);
+  assert.equal(corpValid.result.qualified_invoice_id, "T7000012050002");
+
+  const corpGen = await (
+    await worker.fetch(
+      new Request("https://oracle.example.workers.dev/v1/tools/execute", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ tool: "jp_corp_number_validate", params: { base_12_digits: "000012050002" } }),
+      }),
+      env
+    )
+  ).json();
+  assert.equal(corpGen.result.corporate_number_13, "7000012050002");
+
+  // 14d. webhook_signature_verify (Stripe, GitHub, Shopify) via REST & MCP
+  const secret = "whsec_demo_123";
+  const rawBody = '{"id":"evt_123"}';
+  const stripeHeader = signStripe(rawBody, secret);
+  const stripeVerify = await (
+    await worker.fetch(
+      new Request("https://oracle.example.workers.dev/v1/tools/execute", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          tool: "webhook_signature_verify",
+          params: { provider: "stripe", secret, raw_body: rawBody, signature_header: stripeHeader },
+        }),
+      }),
+      env
+    )
+  ).json();
+  assert.equal(stripeVerify.result.valid, true);
+
+  const ghSig = "sha256=" + crypto.createHmac("sha256", secret).update(rawBody).digest("hex");
+  const mcpVerify = await (
+    await worker.fetch(
+      new Request("https://oracle.example.workers.dev/mcp", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 99,
+          method: "tools/call",
+          params: {
+            name: "execute_jp_m2m_tool",
+            arguments: {
+              tool: "webhook_signature_verify",
+              params: { provider: "github", secret, raw_body: rawBody, signature_header: ghSig },
+            },
+          },
+        }),
+      }),
+      env
+    )
+  ).json();
+  const parsedMcp = JSON.parse(mcpVerify.result.content[0].text);
+  assert.equal(parsedMcp.result.valid, true);
+});
+

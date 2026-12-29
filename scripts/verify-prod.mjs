@@ -98,6 +98,31 @@ async function main() {
     const j = await res.json();
     if (!res.ok || j?.result?.valid !== true) throw new Error(`Unexpected tool output: ${JSON.stringify(j)}`);
   });
+
+  await check("POST /v1/tools/execute (jp_corp_number_validate)", async () => {
+    const res = await fetch(`${baseUrl}/v1/tools/execute`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ tool: "jp_corp_number_validate", params: { corporate_number: "7000012050002" } }),
+    });
+    const j = await res.json();
+    if (!res.ok || j?.result?.valid !== true) throw new Error(`Unexpected corp number output: ${JSON.stringify(j)}`);
+  });
+
+  await check("POST /v1/tools/execute (webhook_signature_verify)", async () => {
+    const res = await fetch(`${baseUrl}/v1/tools/execute`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        tool: "webhook_signature_verify",
+        params: { provider: "github", secret: "test_secret", raw_body: "{\"ok\":true}" },
+      }),
+    });
+    const j = await res.json();
+    if (!res.ok || !String(j?.result?.expected_header || "").startsWith("sha256=")) {
+      throw new Error(`Unexpected webhook output: ${JSON.stringify(j)}`);
+    }
+  });
 }
 
 main();

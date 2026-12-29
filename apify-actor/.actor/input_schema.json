@@ -66,10 +66,12 @@
       "enum": [
         "",
         "jp_invoice_validate",
+        "jp_corp_number_validate",
+        "webhook_signature_verify",
         "jp_paypay_opa_sign",
         "jp_line_signature_verify",
         "jp_stripe_amount_normalize",
-        "jp_jgrants_query_build",
+        "jp_jgrants_build_query",
         "jp_era_zengin_normalize"
       ],
       "default": ""

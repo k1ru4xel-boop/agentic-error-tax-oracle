@@ -148,6 +148,7 @@ async function main() {
   addColumnIfMissing("billing_events", billCols, "caller_hash", "TEXT DEFAULT ''");
   addColumnIfMissing("billing_events", billCols, "fingerprint", "TEXT DEFAULT ''");
   addColumnIfMissing("billing_events", billCols, "latency_ms", "INTEGER DEFAULT 0");
+  addColumnIfMissing("billing_events", billCols, "meta", "TEXT DEFAULT ''");
 
   console.log("[migrate] Ensuring new tables, indexes, backfills, FTS5 rebuild, and sync triggers...");
   runD1BatchFile(`
@@ -167,10 +168,43 @@ async function main() {
       outcome TEXT NOT NULL DEFAULT 'pending',
       created_at INTEGER NOT NULL
     );
+    CREATE TABLE IF NOT EXISTS watch_repos (
+      repo TEXT PRIMARY KEY,
+      ecosystem TEXT NOT NULL,
+      pkg TEXT NOT NULL,
+      source TEXT NOT NULL DEFAULT 'seed',
+      patches_inserted INTEGER NOT NULL DEFAULT 0,
+      hit_yield INTEGER NOT NULL DEFAULT 0,
+      fail_streak INTEGER NOT NULL DEFAULT 0,
+      active INTEGER NOT NULL DEFAULT 1,
+      last_harvest_at INTEGER NOT NULL DEFAULT 0,
+      created_at INTEGER NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS runtime_config (
+      key TEXT PRIMARY KEY,
+      value TEXT NOT NULL,
+      updated_by TEXT NOT NULL DEFAULT 'system',
+      reason TEXT DEFAULT '',
+      updated_at INTEGER NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS profit_strategies (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      hypothesis TEXT NOT NULL,
+      action_type TEXT NOT NULL,
+      payload_json TEXT DEFAULT '',
+      expected_impact TEXT DEFAULT '',
+      status TEXT NOT NULL DEFAULT 'proposed',
+      pr_or_issue_url TEXT DEFAULT '',
+      metrics_snapshot TEXT DEFAULT '',
+      created_at INTEGER NOT NULL
+    );
     CREATE INDEX IF NOT EXISTS idx_patches_slug ON error_patches(ecosystem, slug);
     CREATE INDEX IF NOT EXISTS idx_patches_lifecycle ON error_patches(verified, lifecycle, hit_count DESC);
     CREATE INDEX IF NOT EXISTS idx_queue_demand ON unknown_error_queue(status, next_retry_at, demand_count DESC);
     CREATE INDEX IF NOT EXISTS idx_billing_fp ON billing_events(fingerprint, created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_billing_events_rail_created ON billing_events(rail, created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_watch_repos_active ON watch_repos(active, last_harvest_at ASC);
+    CREATE INDEX IF NOT EXISTS idx_profit_strategies_created ON profit_strategies(created_at DESC);
     CREATE INDEX IF NOT EXISTS idx_feedback_fp ON resolution_feedback(fingerprint, caller_hash, created_at DESC);
     CREATE UNIQUE INDEX IF NOT EXISTS idx_api_keys_session ON api_keys(stripe_checkout_session_id) WHERE stripe_checkout_session_id != '';
 

@@ -4,6 +4,7 @@ import {
   buildQuotaChargeStatement,
   recordExplicitFeedback,
   resolveErrorCore,
+  safeInsertBillingEvent,
   settleX402Payment,
 } from "./resolver";
 import { executePromotedTool, PROMOTED_TOOL_CATALOG } from "./tools";
@@ -43,7 +44,7 @@ export async function handleMcpRpc(request: Request, env: Env, ctx?: ExecutionCo
     },
     {
       name: "execute_jp_m2m_tool",
-      description: `Execute deterministic Japanese business & API micro-tools (${PROMOTED_TOOL_CATALOG.map((t) => t.name).join(", ")}). Eliminates LLM math/encoding/signature hallucinations.`,
+      description: `Execute deterministic Japanese business & webhook security micro-tools (${PROMOTED_TOOL_CATALOG.map((t) => t.name).join(", ")}). Eliminates LLM math/encoding/signature hallucinations.`,
       inputSchema: {
         type: "object",
         required: ["tool", "params"],
@@ -55,7 +56,8 @@ export async function handleMcpRpc(request: Request, env: Env, ctx?: ExecutionCo
           },
           params: {
             type: "object",
-            description: "Tool-specific parameters (e.g. invoice_number, api_key/api_secret/request_uri, channel_secret/raw_body, currency/amount, keyword, date/text)",
+            description:
+              "Tool-specific parameters (invoice_number, corporate_number, provider/secret/raw_body/signature_header, api_key/api_secret/request_uri, channel_secret/raw_body, currency/amount, keyword, date/text)",
           },
         },
       },
@@ -144,14 +146,17 @@ export async function handleMcpRpc(request: Request, env: Env, ctx?: ExecutionCo
 
     const auth = await authenticateRequest(request, env);
     if (!auth.allowed) {
-      await env.DB.prepare(
-        "INSERT INTO billing_events (rail, endpoint, caller_hash, matched, tokens_saved, created_at) VALUES ('blocked_402', ?, ?, 0, 0, ?)"
-      )
-        .bind(`/mcp:${toolName || "unknown"}`, auth.callerHash, Math.floor(Date.now() / 1000))
-        .run();
+      await safeInsertBillingEvent(env, {
+        rail: "blocked_402",
+        endpoint: `/mcp:${toolName || "unknown"}`,
+        callerHash: auth.callerHash,
+        meta: { variant: auth.ctaVariant || "roi_first" },
+      });
 
       // MCPクライアントがHTTP 402でクラッシュせず、エージェントが課金URL・x402条件を読み取れるようにJSON-RPC isErrorで返却
-      const payResp = buildPaymentRequiredResponse(env, auth.paymentError, request.url);
+      const payResp = buildPaymentRequiredResponse(env, auth.paymentError, request.url, {
+        ctaVariant: auth.ctaVariant,
+      });
       const payText = await payResp.text();
       return jsonResponse({
         jsonrpc: "2.0",

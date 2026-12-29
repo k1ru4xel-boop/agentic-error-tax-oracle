@@ -81,4 +81,47 @@ export interface QueueRow {
   last_seen_at: number;
 }
 
-export type BillingRail = "rapidapi" | "apify" | "stripe_key" | "x402" | "free" | "blocked_402";
+export type BillingRail =
+  | "rapidapi"
+  | "apify"
+  | "stripe_key"
+  | "x402"
+  | "free"
+  | "blocked_402"
+  | "checkout_start"
+  | "stripe_paid";
+
+export type CtaVariant = "roi_first" | "credits_first" | "pay_as_you_go";
+
+export interface WatchRepoRow {
+  repo: string;
+  ecosystem: string;
+  pkg: string;
+  source: string;
+  patches_inserted: number;
+  hit_yield: number;
+  fail_streak: number;
+  active: number;
+  last_harvest_at: number;
+  created_at: number;
+}
+
+export interface RuntimeConfigRow {
+  key: string;
+  value: string;
+  updated_by: string;
+  reason: string;
+  updated_at: number;
+}
+
+export interface ProfitStrategyRow {
+  id: number;
+  hypothesis: string;
+  action_type: string;
+  payload_json: string;
+  expected_impact: string;
+  status: string;
+  pr_or_issue_url: string;
+  metrics_snapshot: string;
+  created_at: number;
+}

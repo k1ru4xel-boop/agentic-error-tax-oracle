@@ -1,0 +1,31 @@
+name: Autonomous AI Profit Strategist
+
+on:
+  schedule:
+    # 毎日 UTC 04:00 (JST 13:00) に収益ファネル・需要キュー・外部トレンドを分析して改善提案＆安全調整を実行
+    - cron: '0 4 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+  issues: write
+
+jobs:
+  strategize:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Run Autonomous AI Profit Strategist
+        env:
+          ORACLE_URL: ${{ secrets.ORACLE_URL }}
+          INGEST_SECRET: ${{ secrets.INGEST_SECRET }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+        run: node scripts/profit-strategist.mjs

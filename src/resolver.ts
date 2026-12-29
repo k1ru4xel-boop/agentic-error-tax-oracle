@@ -1,4 +1,4 @@
-import { BillingRail, Env, ErrorPatchRow } from "./types";
+import { BillingRail, CtaVariant, Env, ErrorPatchRow } from "./types";
 import {
   buildFtsMatchQuery,
   computeErrorFingerprint,
@@ -37,6 +37,7 @@ export interface AuthResult {
   rail: BillingRail;
   callerHash: string;
   remainingFree?: number;
+  ctaVariant?: CtaVariant;
   apiKey?: string;
   bucketKey?: string;
   missBucketKey?: string;
@@ -376,10 +377,16 @@ export async function authenticateRequest(request: Request, env: Env): Promise<A
     };
   }
 
-  // Rail 5: Free Daily Sandbox Quota
-  const freeQuota = Math.max(0, Number(env.FREE_DAILY_QUOTA || "5"));
-  if (freeQuota === 0) {
-    return { allowed: false, rail: "blocked_402", callerHash: "free_disabled", remainingFree: 0 };
+  // Rail 5: Free Daily Sandbox Quota (with bounded runtime_config + A/B CTA experiment)
+  const envQuota = Math.max(0, Number(env.FREE_DAILY_QUOTA ?? "5"));
+  if (envQuota === 0) {
+    return {
+      allowed: false,
+      rail: "blocked_402",
+      callerHash: "free_disabled",
+      remainingFree: 0,
+      ctaVariant: "roi_first",
+    };
   }
 
   const ua = (request.headers.get("User-Agent") || "").slice(0, 64);
@@ -389,19 +396,28 @@ export async function authenticateRequest(request: Request, env: Env): Promise<A
   const bucketKey = `${ipHash}:${today}`;
   const missBucketKey = `miss:${ipHash}:${today}`;
 
-  const [hitRow, missRow] = await Promise.all([
+  const [hitRow, missRow, cfgRes] = await Promise.all([
     env.DB.prepare("SELECT req_count FROM free_quota_usage WHERE bucket_key = ?")
       .bind(bucketKey)
       .first<{ req_count: number }>(),
     env.DB.prepare("SELECT req_count FROM free_quota_usage WHERE bucket_key = ?")
       .bind(missBucketKey)
       .first<{ req_count: number }>(),
+    env.DB.prepare("SELECT key, value FROM runtime_config WHERE key IN ('free_daily_quota', 'cta_variant')")
+      .all<{ key: string; value: string }>()
+      .catch(() => ({ results: [] as Array<{ key: string; value: string }> })),
   ]);
+
+  const cfgMap = new Map<string, string>((cfgRes.results || []).map((r) => [r.key, r.value]));
+  const tunedQuota = Number(cfgMap.get("free_daily_quota"));
+  const freeQuota =
+    Number.isFinite(tunedQuota) && tunedQuota >= 1 && tunedQuota <= 20 ? Math.round(tunedQuota) : envQuota;
+  const ctaVariant = pickStickyVariant(callerHash, cfgMap.get("cta_variant"));
 
   const current = Number(hitRow?.req_count || 0);
   const currentMiss = Number(missRow?.req_count || 0);
   if (current >= freeQuota || currentMiss >= freeQuota * 4) {
-    return { allowed: false, rail: "blocked_402", callerHash, remainingFree: 0 };
+    return { allowed: false, rail: "blocked_402", callerHash, remainingFree: 0, ctaVariant };
   }
 
   return {
@@ -413,6 +429,142 @@ export async function authenticateRequest(request: Request, env: Env): Promise<A
     currentFreeCount: current,
     freeQuota,
     remainingFree: Math.max(0, freeQuota - current),
+    ctaVariant,
+  };
+}
+
+export const CTA_VARIANTS: readonly CtaVariant[] = ["roi_first", "credits_first", "pay_as_you_go"] as const;
+
+export function pickStickyVariant(seed: string, configured?: string): CtaVariant {
+  if (configured === "roi_first" || configured === "credits_first" || configured === "pay_as_you_go") {
+    return configured;
+  }
+  let acc = 0;
+  for (let i = 0; i < seed.length; i++) acc = (acc + seed.charCodeAt(i)) % 997;
+  return CTA_VARIANTS[acc % CTA_VARIANTS.length];
+}
+
+export async function readRuntimeConfig(env: Env): Promise<{
+  freeDailyQuota: number;
+  ctaVariantSetting: string;
+  entries: Array<{ key: string; value: string; updated_by: string; reason: string; updated_at: number }>;
+}> {
+  const envQuota = Math.max(0, Number(env.FREE_DAILY_QUOTA ?? "5"));
+  try {
+    const res = await env.DB.prepare(
+      "SELECT key, value, updated_by, reason, updated_at FROM runtime_config ORDER BY updated_at DESC"
+    ).all<{ key: string; value: string; updated_by: string; reason: string; updated_at: number }>();
+    const rows = res.results || [];
+    const map = new Map(rows.map((r) => [r.key, r.value]));
+    const qRaw = Number(map.get("free_daily_quota"));
+    const freeDailyQuota =
+      envQuota === 0
+        ? 0
+        : Number.isFinite(qRaw) && qRaw >= 1 && qRaw <= 20
+          ? Math.round(qRaw)
+          : envQuota;
+    return {
+      freeDailyQuota,
+      ctaVariantSetting: map.get("cta_variant") || "auto",
+      entries: rows,
+    };
+  } catch {
+    return {
+      freeDailyQuota: envQuota,
+      ctaVariantSetting: "auto",
+      entries: [],
+    };
+  }
+}
+
+export async function safeInsertBillingEvent(
+  env: Env,
+  ev: {
+    rail: BillingRail;
+    endpoint: string;
+    callerHash: string;
+    fingerprint?: string;
+    matched?: number;
+    tokensSaved?: number;
+    latencyMs?: number;
+    meta?: Record<string, unknown>;
+    createdAt?: number;
+  }
+): Promise<void> {
+  const nowSec = ev.createdAt || Math.floor(Date.now() / 1000);
+  const metaJson = ev.meta ? JSON.stringify(ev.meta).slice(0, 500) : "";
+  try {
+    await env.DB.prepare(
+      "INSERT INTO billing_events (rail, endpoint, caller_hash, fingerprint, matched, tokens_saved, latency_ms, meta, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"
+    )
+      .bind(
+        ev.rail,
+        ev.endpoint,
+        ev.callerHash,
+        ev.fingerprint || "",
+        ev.matched ?? 0,
+        ev.tokensSaved ?? 0,
+        ev.latencyMs ?? 0,
+        metaJson,
+        nowSec
+      )
+      .run();
+  } catch {
+    // Fallback cleanly if legacy table schema lacks meta column
+    await env.DB.prepare(
+      "INSERT INTO billing_events (rail, endpoint, caller_hash, fingerprint, matched, tokens_saved, latency_ms, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
+    )
+      .bind(
+        ev.rail,
+        ev.endpoint,
+        ev.callerHash,
+        ev.fingerprint || "",
+        ev.matched ?? 0,
+        ev.tokensSaved ?? 0,
+        ev.latencyMs ?? 0,
+        nowSec
+      )
+      .run();
+  }
+}
+
+function buildTrackedStripeUrls(env: Env, source: string, variant: CtaVariant): { proUrl: string; creditsUrl: string } {
+  const baseUrl = (env.PUBLIC_BASE_URL || "https://example.workers.dev").replace(/\/$/, "");
+  const hasStripeDynamic = Boolean(env.STRIPE_SECRET_KEY);
+  const qs = `&source=${encodeURIComponent(source)}&variant=${encodeURIComponent(variant)}`;
+  const proUrl = env.STRIPE_PAYMENT_LINK || (hasStripeDynamic ? `${baseUrl}/v1/checkout/start?plan=pro${qs}` : `${baseUrl}/#connect`);
+  const creditsUrl =
+    env.STRIPE_CREDITS_PAYMENT_LINK ||
+    (hasStripeDynamic ? `${baseUrl}/v1/checkout/start?plan=credits${qs}` : `${baseUrl}/#connect`);
+  return { proUrl, creditsUrl };
+}
+
+export function buildQuotaNotice(
+  env: Env,
+  auth: AuthResult,
+  isCharged: boolean
+): Record<string, unknown> | undefined {
+  if (auth.rail !== "free" || auth.remainingFree === undefined) return undefined;
+  const remainingAfter = Math.max(0, auth.remainingFree - (isCharged ? 1 : 0));
+  if (remainingAfter > 2) return undefined;
+
+  const variant: CtaVariant = auth.ctaVariant || "roi_first";
+  const { proUrl, creditsUrl } = buildTrackedStripeUrls(env, "quota_low", variant);
+  const creditsCalls = Number(env.STRIPE_CREDITS_CALLS || "500");
+  const creditsPrice = Number(env.STRIPE_CREDITS_PRICE_USD || "9");
+  const x402Configured = Boolean((env.X402_PAY_TO_ADDRESS || "").trim());
+
+  return {
+    free_remaining_today: remainingAfter,
+    variant,
+    message:
+      remainingAfter === 0
+        ? `Daily free sandbox quota exhausted. Upgrade via $${creditsPrice} Prepaid Credits (${creditsCalls} cures) or Pro to keep agents running.`
+        : `Only ${remainingAfter} free sandbox cure(s) left today. Switch to $${creditsPrice} Prepaid Credits (${creditsCalls} cures, no expiry)${x402Configured ? " or x402 USDC" : ""} to prevent interruption.`,
+    recommended_checkout_url: variant === "pay_as_you_go" && env.APIFY_ACTOR_URL ? env.APIFY_ACTOR_URL : creditsUrl,
+    credits_checkout_url: creditsUrl,
+    pro_checkout_url: proUrl,
+    apify_actor_url: env.APIFY_ACTOR_URL || null,
   };
 }
 
@@ -435,19 +587,42 @@ export function buildQuotaChargeStatement(env: Env, auth: AuthResult, isHit: boo
   return null;
 }
 
-export function buildPaymentRequiredResponse(env: Env, paymentError?: string, requestUrl?: string): Response {
+export function buildPaymentRequiredResponse(
+  env: Env,
+  paymentError?: string,
+  requestUrl?: string,
+  opts?: { ctaVariant?: CtaVariant }
+): Response {
   const baseUrl = (env.PUBLIC_BASE_URL || "https://example.workers.dev").replace(/\/$/, "");
   const x402Meta = buildX402Requirements(env, requestUrl || `${baseUrl}/v1/resolve`);
-  const hasStripeDynamic = Boolean(env.STRIPE_SECRET_KEY);
-  const stripeProUrl = env.STRIPE_PAYMENT_LINK || (hasStripeDynamic ? `${baseUrl}/v1/checkout/start?plan=pro` : `${baseUrl}/#connect`);
-  const stripeCreditsUrl =
-    env.STRIPE_CREDITS_PAYMENT_LINK ||
-    (hasStripeDynamic ? `${baseUrl}/v1/checkout/start?plan=credits` : `${baseUrl}/#connect`);
+  const variant: CtaVariant = opts?.ctaVariant || "roi_first";
+  const { proUrl: stripeProUrl, creditsUrl: stripeCreditsUrl } = buildTrackedStripeUrls(env, "402", variant);
+  const creditsCalls = Number(env.STRIPE_CREDITS_CALLS || "500");
+  const creditsPrice = Number(env.STRIPE_CREDITS_PRICE_USD || "9");
+
+  const ctaCopy: Record<CtaVariant, { headline: string; primary_rail: string; primary_url: string | null }> = {
+    roi_first: {
+      headline: `Save ~5x in LLM tokens: $${x402Meta.priceUsd}/cure beats $0.15-$0.50 in failed agent retry loops.`,
+      primary_rail: "stripe_credits",
+      primary_url: stripeCreditsUrl,
+    },
+    credits_first: {
+      headline: `Unlock ${creditsCalls} deterministic fixes instantly for $${creditsPrice} one-time (no subscription, never expires).`,
+      primary_rail: "stripe_credits",
+      primary_url: stripeCreditsUrl,
+    },
+    pay_as_you_go: {
+      headline: `Zero-commitment machine billing: pay $${x402Meta.priceUsd} per cure via Apify Store, x402 USDC, or $${creditsPrice} Credits.`,
+      primary_rail: env.APIFY_ACTOR_URL ? "apify_store" : x402Meta.payTo ? "x402" : "stripe_credits",
+      primary_url: env.APIFY_ACTOR_URL || stripeCreditsUrl,
+    },
+  };
 
   const x402Enabled = Boolean(x402Meta.payTo);
   const headers: Record<string, string> = {
     "X-Payment-Required": "true",
     "X-Price-USD": x402Meta.priceUsd,
+    "X-CTA-Variant": variant,
   };
   if (x402Enabled) {
     const v2Obj = paymentError ? { ...x402Meta.v2HeaderObj, error: paymentError } : x402Meta.v2HeaderObj;
@@ -460,6 +635,10 @@ export function buildPaymentRequiredResponse(env: Env, paymentError?: string, re
       code: "ERR_QUOTA_EXCEEDED_402",
       ...(paymentError ? { payment_error: paymentError } : {}),
       ...(x402Enabled ? { x402Version: 1, accepts: [x402Meta.v1Req] } : {}),
+      cta_experiment: {
+        variant,
+        ...ctaCopy[variant],
+      },
       economics: {
         price_per_resolution_usd: Number(x402Meta.priceUsd),
         billing_policy: "No-Cure-No-Pay: Quota and x402 USDC settlement run ONLY when a verified cure or tool result succeeds.",

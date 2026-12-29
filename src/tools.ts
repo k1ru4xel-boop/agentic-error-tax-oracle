@@ -1,6 +1,6 @@
 import { AuthResult, buildQuotaChargeStatement } from "./resolver";
 import { Env } from "./types";
-import { bytesToBase64, hmacSha256, md5Bytes, timingSafeEqual } from "./utils";
+import { bytesToBase64, bytesToHex, hmacSha256, md5Bytes, timingSafeEqual } from "./utils";
 
 export type JpToolName =
   | "jp_invoice_validate"
@@ -8,7 +8,9 @@ export type JpToolName =
   | "jp_line_signature_verify"
   | "jp_stripe_amount_normalize"
   | "jp_jgrants_build_query"
-  | "jp_era_zengin_normalize";
+  | "jp_era_zengin_normalize"
+  | "jp_corp_number_validate"
+  | "webhook_signature_verify";
 
 export interface ToolExecuteInput {
   tool: string;
@@ -153,6 +155,14 @@ export const PROMOTED_TOOL_CATALOG = [
     name: "jp_era_zengin_normalize",
     description: "Convert Japanese era dates (令和/平成/R8) to ISO/fiscal year and normalize text/bank codes to Zengin half-width.",
   },
+  {
+    name: "jp_corp_number_validate",
+    description: "Validate 13-digit Japanese NTA Corporate Number (houjin bangou without T) or compute check digit from 12 base digits.",
+  },
+  {
+    name: "webhook_signature_verify",
+    description: "Deterministic HMAC-SHA256 webhook signature validator/generator for Stripe (t=,v1=), GitHub (sha256=), Shopify (Base64), and generic HMAC.",
+  },
 ];
 
 export async function executePromotedTool(
@@ -287,6 +297,124 @@ export async function executePromotedTool(
         out.branch_code = digits.padStart(3, "0").slice(0, 3);
       }
       result = out;
+      break;
+    }
+
+    case "jp_corp_number_validate": {
+      const raw = String(p.corporate_number ?? p.number ?? "").normalize("NFKC").replace(/[\s-]/g, "").toUpperCase();
+      const base12Input = p.base_12_digits !== undefined ? String(p.base_12_digits).normalize("NFKC").replace(/\D/g, "") : "";
+
+      if (base12Input && /^\d{12}$/.test(base12Input)) {
+        const cd = computeCorporateCheckDigit(base12Input);
+        const corp13 = `${cd}${base12Input}`;
+        result = {
+          valid: true,
+          generated: true,
+          corporate_number_13: corp13,
+          qualified_invoice_id: `T${corp13}`,
+          check_digit: cd,
+          base_12_digits: base12Input,
+        };
+        break;
+      }
+
+      const strippedPrefix = raw.startsWith("T");
+      const digitsOnly = strippedPrefix ? raw.slice(1) : raw;
+      if (!/^\d{13}$/.test(digitsOnly)) {
+        result = {
+          valid: false,
+          corporate_number_13: null,
+          qualified_invoice_id: null,
+          reason: "Corporate Number must be exactly 13 digits (without 'T' prefix)",
+        };
+        break;
+      }
+      const actualCheck = Number(digitsOnly[0]);
+      const base12 = digitsOnly.slice(1);
+      const expectedCheck = computeCorporateCheckDigit(base12);
+      const valid = actualCheck === expectedCheck;
+      result = {
+        valid,
+        stripped_invoice_prefix: strippedPrefix,
+        corporate_number_13: valid ? digitsOnly : `${expectedCheck}${base12}`,
+        qualified_invoice_id: valid ? `T${digitsOnly}` : `T${expectedCheck}${base12}`,
+        actual_check_digit: actualCheck,
+        expected_check_digit: expectedCheck,
+      };
+      break;
+    }
+
+    case "webhook_signature_verify": {
+      const provider = String(p.provider || "hmac_sha256").trim().toLowerCase();
+      const secret = String(p.secret || "");
+      const rawBody = typeof p.raw_body === "string" ? p.raw_body : p.raw_body !== undefined ? JSON.stringify(p.raw_body) : "";
+      const sigHeader = String(p.signature_header || p.signature || "").trim();
+
+      if (!secret || rawBody === "") {
+        return { ok: false, status: 400, body: { error: "secret and raw_body are required" } };
+      }
+
+      if (provider === "stripe") {
+        const tsParam = p.timestamp !== undefined ? String(p.timestamp) : "";
+        let headerTs = tsParam;
+        const headerV1s: string[] = [];
+        if (sigHeader) {
+          for (const part of sigHeader.split(",")) {
+            const eq = part.indexOf("=");
+            if (eq <= 0) continue;
+            const k = part.slice(0, eq).trim();
+            const v = part.slice(eq + 1).trim();
+            if (k === "t") headerTs = v;
+            if (k === "v1") headerV1s.push(v);
+          }
+        }
+        const tsToSign = headerTs || String(nowSec);
+        const mac = await hmacSha256(secret, `${tsToSign}.${rawBody}`);
+        const expectedHex = bytesToHex(mac);
+        const tolerance = p.timestamp_tolerance_sec !== undefined ? Number(p.timestamp_tolerance_sec) : 300;
+        const timestampOk = tolerance <= 0 ? true : Math.abs(nowSec - Number(tsToSign)) <= tolerance;
+        const sigOk = headerV1s.length > 0 ? headerV1s.some((s) => timingSafeEqual(s.toLowerCase(), expectedHex)) : undefined;
+        result = {
+          provider: "stripe",
+          expected_header: `t=${tsToSign},v1=${expectedHex}`,
+          expected_v1: expectedHex,
+          timestamp: tsToSign,
+          ...(sigOk !== undefined ? { signature_valid: sigOk, timestamp_valid: timestampOk, valid: sigOk && timestampOk } : {}),
+        };
+      } else if (provider === "github") {
+        const mac = await hmacSha256(secret, rawBody);
+        const expectedHeader = `sha256=${bytesToHex(mac)}`;
+        result = {
+          provider: "github",
+          expected_header: expectedHeader,
+          ...(sigHeader ? { valid: timingSafeEqual(sigHeader.toLowerCase(), expectedHeader) } : {}),
+        };
+      } else if (provider === "shopify") {
+        const mac = await hmacSha256(secret, rawBody);
+        const expectedBase64 = bytesToBase64(mac);
+        result = {
+          provider: "shopify",
+          expected_header: expectedBase64,
+          ...(sigHeader ? { valid: timingSafeEqual(sigHeader, expectedBase64) } : {}),
+        };
+      } else {
+        const mac = await hmacSha256(secret, rawBody);
+        const expectedHex = bytesToHex(mac);
+        const expectedBase64 = bytesToBase64(mac);
+        const normalizedSupplied = sigHeader.startsWith("sha256=") ? sigHeader.slice(7) : sigHeader;
+        result = {
+          provider: "hmac_sha256",
+          expected_hex: expectedHex,
+          expected_base64: expectedBase64,
+          ...(sigHeader
+            ? {
+                valid:
+                  timingSafeEqual(normalizedSupplied.toLowerCase(), expectedHex) ||
+                  timingSafeEqual(sigHeader, expectedBase64),
+              }
+            : {}),
+        };
+      }
       break;
     }
 
